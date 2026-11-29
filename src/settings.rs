@@ -658,20 +658,125 @@ fn merge(base: &mut serde_json::Value, over: serde_json::Value) {
     }
 }
 
+#[derive(Debug)]
+pub enum ReadError {
+    Io(std::io::Error),
+    Json(serde_json::Error),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) => err.fmt(f),
+            Self::Json(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Json(err) => Some(err),
+        }
+    }
+}
+
+fn read_optional_text(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn read_optional_source(path: Option<&std::path::Path>) -> Result<Option<String>, ReadError> {
+    let Some(path) = path else { return Ok(None) };
+    read_optional_text(path).map_err(ReadError::Io)
+}
+
+/// Applies changes between `base` and `desired` onto `target`. Objects merge recursively key by
+/// key so unrelated settings saved concurrently on disk stay intact.
+fn apply_json_diff(target: &mut serde_json::Value, base: &serde_json::Value, desired: &serde_json::Value) {
+    if desired == base {
+        return;
+    }
+    match (target, base, desired) {
+        (
+            serde_json::Value::Object(target_map),
+            serde_json::Value::Object(base_map),
+            serde_json::Value::Object(desired_map),
+        ) => {
+            for (key, base_val) in base_map {
+                if !desired_map.contains_key(key) {
+                    target_map.remove(key);
+                } else if let (Some(desired_val), Some(target_val)) = (desired_map.get(key), target_map.get_mut(key)) {
+                    apply_json_diff(target_val, base_val, desired_val);
+                }
+            }
+            for (key, desired_val) in desired_map {
+                match base_map.get(key) {
+                    None => {
+                        target_map.insert(key.clone(), desired_val.clone());
+                    }
+                    Some(base_val) if desired_val != base_val && !target_map.contains_key(key) => {
+                        target_map.insert(key.clone(), desired_val.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (target, _, desired) => *target = desired.clone(),
+    }
+}
+
+fn backup_unreadable_file(file: &std::path::Path) {
+    let Ok(bytes) = std::fs::read(file) else { return };
+    if bytes.is_empty() {
+        return;
+    }
+    let mut bak = file.as_os_str().to_os_string();
+    bak.push(".bak");
+    let _ = crate::fs::atomic::write(std::path::Path::new(&bak), bytes);
+}
+
 impl Settings {
     pub fn load() -> Self {
-        Self::read().and_then(Result::ok).unwrap_or_default()
+        Self::load_or_report().0
+    }
+
+    pub(crate) fn load_or_report() -> (Self, Option<String>) {
+        Self::load_or_report_from(file().as_deref(), managed_file().as_deref())
+    }
+
+    fn load_or_report_from(own_file: Option<&std::path::Path>, managed: Option<&std::path::Path>) -> (Self, Option<String>) {
+        match Self::read_from(own_file, managed) {
+            Some(Ok(settings)) => (settings, None),
+            Some(Err(err)) => (Self::default(), Some(err.to_string())),
+            None => (Self::default(), None),
+        }
     }
 
     /// The settings as the files have them now, `managed.json` over `settings.json`: `None` when
-    /// there is neither, an error when one is not valid JSON (say, half way through an edit by hand).
-    pub fn read() -> Option<Result<Self, serde_json::Error>> {
-        let own = file().and_then(|f| std::fs::read_to_string(f).ok());
-        let managed = managed_file().and_then(|f| std::fs::read_to_string(f).ok());
+    /// there is neither, an error when one cannot be read or is not valid JSON (say, half way through
+    /// an edit by hand).
+    pub fn read() -> Option<Result<Self, ReadError>> {
+        Self::read_from(file().as_deref(), managed_file().as_deref())
+    }
+
+    fn read_from(own_file: Option<&std::path::Path>, managed: Option<&std::path::Path>) -> Option<Result<Self, ReadError>> {
+        let own = match read_optional_source(own_file) {
+            Ok(text) => text,
+            Err(err) => return Some(Err(err)),
+        };
+        let managed = match read_optional_source(managed) {
+            Ok(text) => text,
+            Err(err) => return Some(Err(err)),
+        };
         if own.is_none() && managed.is_none() {
             return None;
         }
-        Some(Self::from_texts(own.as_deref(), managed.as_deref()))
+        Some(Self::from_texts(own.as_deref(), managed.as_deref()).map_err(ReadError::Json))
     }
 
     /// `settings.json`'s text with `managed.json`'s laid over it.
@@ -696,18 +801,82 @@ impl Settings {
         (kept, shown)
     }
 
-    pub fn save(&self) {
-        // As administrator the settings belong to someone else's home
+    /// Saves only fields that changed since `previous`, merging onto whatever is currently on disk
+    /// under an advisory lock. When `overwrite_invalid` is false, an unreadable or broken file on
+    /// disk is left untouched; when true, it is rescued to a `.bak` sibling before replacing it.
+    pub(crate) fn save_changes(&self, previous: &Self, overwrite_invalid: bool) -> Result<(), String> {
         if crate::fs::admin::is_admin() {
-            return;
+            return Ok(());
         }
-        let Some(file) = file() else { return };
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        let Some(file) = file() else { return Ok(()) };
+        self.save_changes_to(&file, previous, overwrite_invalid)
+    }
+
+    pub(crate) fn save_changes_to(&self, file: &std::path::Path, previous: &Self, overwrite_invalid: bool) -> Result<(), String> {
+        crate::fs::atomic::with_lock(crate::fs::atomic::parent_dir(file), || {
+            let desired_val = serde_json::to_value(self).map_err(|e| e.to_string())?;
+            let disk_state = match read_optional_text(file) {
+                Ok(None) => Ok(None),
+                Ok(Some(text)) => match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(val) if val.is_object() => Ok(Some(val)),
+                    Ok(_) => Err("expected a JSON object".to_owned()),
+                    Err(err) => Err(err.to_string()),
+                },
+                Err(err) => Err(err.to_string()),
+            };
+            let merged = match disk_state {
+                Ok(None) => desired_val,
+                Ok(Some(mut disk)) => {
+                    let base_val = serde_json::to_value(previous).map_err(|e| e.to_string())?;
+                    apply_json_diff(&mut disk, &base_val, &desired_val);
+                    disk
+                }
+                Err(err) if !overwrite_invalid => return Err(err),
+                Err(_) => {
+                    backup_unreadable_file(file);
+                    desired_val
+                }
+            };
+            let json = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?;
+            crate::fs::atomic::write(file, json).map_err(|e| e.to_string())
+        })
+    }
+
+    /// Whether `self` and `other` match on all shared user preferences, ignoring per-window
+    /// session/view fields (`session_tabs`, `session_active`, `last_dir`, `folder_views`, the
+    /// chooser's `chooser_view_mode` in main windows, and `view_mode` in chooser windows or when
+    /// per-folder view memory is enabled).
+    pub(crate) fn same_preferences(&self, other: &Self, is_chooser: bool) -> bool {
+        let mut a = self.clone();
+        let mut b = other.clone();
+        let ignore_view_mode = is_chooser || (a.remember_view_per_folder && b.remember_view_per_folder);
+        for s in [&mut a, &mut b] {
+            s.session_tabs.clear();
+            s.session_active = 0;
+            s.last_dir = None;
+            s.folder_views.clear();
+            if !is_chooser {
+                s.chooser_view_mode = ViewMode::List;
+            }
+            if ignore_view_mode {
+                s.view_mode = ViewMode::List;
+            }
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(file, json);
+        a == b
+    }
+
+    /// Merges shared preferences from `incoming` while keeping this window's own session and
+    /// per-folder state so reloading external changes cannot trigger a write-back loop.
+    pub(crate) fn with_shared_from(&self, incoming: &Self, is_chooser: bool) -> Self {
+        let mut merged = incoming.clone();
+        merged.session_tabs = self.session_tabs.clone();
+        merged.session_active = self.session_active;
+        merged.last_dir = self.last_dir.clone();
+        merged.folder_views = self.folder_views.clone();
+        if !is_chooser && self.remember_view_per_folder && incoming.remember_view_per_folder {
+            merged.view_mode = self.view_mode;
         }
+        merged
     }
 }
 
@@ -751,5 +920,253 @@ mod tests {
         assert_eq!(s.scroll_speed, SCROLL_SPEED_DEFAULT);
         assert!(Settings::from_texts(Some("{ broken"), None).is_err());
         assert!(Settings::from_texts(None, Some("[1, 2")).is_err());
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("ski_settings_{name}_{}_{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn save_changes_merges_concurrent_updates_and_preserves_unknown_keys() {
+        let dir = TempDir::new("merge");
+        let file = dir.0.join("settings.json");
+        std::fs::write(
+            &file,
+            r#"{
+  "theme": "nord",
+  "opacity": 80,
+  "plugins": { "git": false },
+  "future_key": "keep"
+}"#,
+        )
+        .unwrap();
+
+        let base = Settings::read_from(Some(&file), None).unwrap().unwrap();
+        let mut window_a = base.clone();
+        window_a.theme = "light".to_owned();
+        window_a.plugins.insert("tags".to_owned(), true);
+        window_a.save_changes_to(&file, &base, false).unwrap();
+
+        // Window B still holds the older snapshot `base` when it saves a different setting
+        let mut window_b = base.clone();
+        window_b.show_hidden = true;
+        window_b.plugins.insert("archive".to_owned(), false);
+        window_b.save_changes_to(&file, &base, false).unwrap();
+
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(raw["theme"], "light");
+        assert_eq!(raw["show_hidden"], true);
+        assert_eq!(raw["opacity"], 80);
+        assert_eq!(raw["future_key"], "keep");
+        assert_eq!(raw["plugins"]["git"], false);
+        assert_eq!(raw["plugins"]["tags"], true);
+        assert_eq!(raw["plugins"]["archive"], false);
+    }
+
+    #[test]
+    fn save_changes_removes_deleted_map_entries_only() {
+        let dir = TempDir::new("remove");
+        let file = dir.0.join("settings.json");
+        std::fs::write(&file, r#"{ "keybinds": { "Copy": ["Ctrl+C"], "Paste": ["Ctrl+V"] } }"#).unwrap();
+
+        let base = Settings::read_from(Some(&file), None).unwrap().unwrap();
+        let mut window_b = base.clone();
+        window_b.keybinds.insert("Cut".to_owned(), vec!["Ctrl+X".to_owned()]);
+        window_b.save_changes_to(&file, &base, false).unwrap();
+
+        let mut window_a = base.clone();
+        window_a.keybinds.remove("Copy");
+        window_a.save_changes_to(&file, &base, false).unwrap();
+
+        let loaded = Settings::read_from(Some(&file), None).unwrap().unwrap();
+        assert!(!loaded.keybinds.contains_key("Copy"));
+        assert_eq!(loaded.keybinds.get("Paste"), Some(&vec!["Ctrl+V".to_owned()]));
+        assert_eq!(loaded.keybinds.get("Cut"), Some(&vec!["Ctrl+X".to_owned()]));
+    }
+
+    #[test]
+    fn save_changes_refuses_to_clobber_invalid_disk_file_unless_explicit() {
+        let dir = TempDir::new("invalid");
+        let file = dir.0.join("settings.json");
+        std::fs::write(&file, "{ broken json").unwrap();
+
+        let (loaded, report) = Settings::load_or_report_from(Some(&file), None);
+        assert!(report.is_some());
+        assert_eq!(loaded, Settings::default());
+
+        let mut modified = loaded.clone();
+        modified.view_mode = ViewMode::Grid;
+        // Background session/view sync must never wipe a broken settings file
+        assert!(modified.save_changes_to(&file, &loaded, false).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ broken json");
+
+        // Explicit save rescues the broken content to .bak before replacing settings.json
+        modified.save_changes_to(&file, &loaded, true).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.0.join("settings.json.bak")).unwrap(), "{ broken json");
+        let reread = Settings::read_from(Some(&file), None).unwrap().unwrap();
+        assert_eq!(reread.view_mode, ViewMode::Grid);
+    }
+
+    #[test]
+    fn managed_settings_do_not_leak_into_settings_json_when_unrelated_fields_change() {
+        let dir = TempDir::new("managed");
+        let own = dir.0.join("settings.json");
+        let managed = dir.0.join("managed.json");
+        std::fs::write(&own, r#"{ "opacity": 100 }"#).unwrap();
+        std::fs::write(&managed, r#"{ "opacity": 75 }"#).unwrap();
+
+        let loaded = Settings::read_from(Some(&own), Some(&managed)).unwrap().unwrap();
+        assert_eq!(loaded.opacity, 75);
+
+        let mut updated = loaded.clone();
+        updated.show_hidden = true;
+        updated.save_changes_to(&own, &loaded, false).unwrap();
+
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&own).unwrap()).unwrap();
+        assert_eq!(raw["opacity"], 100, "settings.json keeps the user's own value for managed keys");
+        assert_eq!(raw["show_hidden"], true);
+    }
+
+    #[test]
+    fn read_from_reports_non_utf8_as_error_and_leaves_file_intact() {
+        let dir = TempDir::new("binary");
+        let file = dir.0.join("settings.json");
+        std::fs::write(&file, [0xffu8, 0xfeu8, b'{']).unwrap();
+
+        assert!(matches!(Settings::read_from(Some(&file), None), Some(Err(ReadError::Io(_)))));
+        let (loaded, report) = Settings::load_or_report_from(Some(&file), None);
+        assert!(report.is_some());
+        let mut modified = loaded.clone();
+        modified.show_hidden = true;
+        assert!(modified.save_changes_to(&file, &loaded, false).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), vec![0xffu8, 0xfeu8, b'{']);
+    }
+
+    #[test]
+    fn concurrent_settings_saves_never_corrupt_or_drop_changes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = Arc::new(TempDir::new("concurrent"));
+        let file = Arc::new(dir.0.join("settings.json"));
+        let base = Settings::default();
+        base.save_changes_to(&file, &base, false).unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let mut writers = Vec::new();
+        for w in 0..4 {
+            let file = Arc::clone(&file);
+            let base = base.clone();
+            writers.push(std::thread::spawn(move || {
+                for step in 0..10 {
+                    let mut next = base.clone();
+                    next.plugins.insert(format!("w{w}_{step}"), true);
+                    next.save_changes_to(&file, &base, false).unwrap();
+                }
+            }));
+        }
+        let reader = {
+            let file = Arc::clone(&file);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    let res = Settings::read_from(Some(&file), None)
+                        .expect("settings.json should never disappear")
+                        .expect("settings.json should never parse as invalid/empty");
+                    let _ = res;
+                }
+            })
+        };
+
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+
+        let final_settings = Settings::read_from(Some(&file), None).unwrap().unwrap();
+        for w in 0..4 {
+            for step in 0..10 {
+                assert_eq!(final_settings.plugins.get(&format!("w{w}_{step}")), Some(&true));
+            }
+        }
+    }
+
+    #[test]
+    fn same_preferences_ignores_session_and_window_mode_churn() {
+        let base = Settings::default();
+        let mut other_window = base.clone();
+        other_window.session_tabs = vec![PathBuf::from("/tmp/other")];
+        other_window.session_active = 2;
+        other_window.last_dir = Some(PathBuf::from("/tmp/other"));
+        other_window.folder_views.insert(PathBuf::from("/tmp/other"), ViewMode::Grid);
+        other_window.chooser_view_mode = ViewMode::Grid;
+
+        assert!(other_window.same_preferences(&base, false));
+
+        // Chooser ignores main window's `view_mode`, and main window reloads on `view_mode` unless per-folder is active
+        let mut main_grid = base.clone();
+        main_grid.view_mode = ViewMode::Grid;
+        assert!(main_grid.same_preferences(&base, true));
+        assert!(!main_grid.same_preferences(&base, false));
+
+        let per_folder_a = Settings { remember_view_per_folder: true, view_mode: ViewMode::List, ..Default::default() };
+        let mut per_folder_b = per_folder_a.clone();
+        per_folder_b.view_mode = ViewMode::Grid;
+        per_folder_b.folder_views.insert(PathBuf::from("/b"), ViewMode::Grid);
+        assert!(per_folder_b.same_preferences(&per_folder_a, false));
+
+        let mut pref_changed = other_window.clone();
+        pref_changed.opacity = 85;
+        assert!(!pref_changed.same_preferences(&base, false));
+    }
+
+    #[test]
+    fn with_shared_from_keeps_window_session_while_applying_external_preferences() {
+        let mut local = Settings {
+            session_tabs: vec![PathBuf::from("/local")],
+            session_active: 0,
+            last_dir: Some(PathBuf::from("/local")),
+            remember_view_per_folder: true,
+            view_mode: ViewMode::List,
+            ..Default::default()
+        };
+        local.folder_views.insert(PathBuf::from("/local"), ViewMode::List);
+
+        let mut incoming = Settings {
+            theme: "nord".to_owned(),
+            opacity: 80,
+            session_tabs: vec![PathBuf::from("/other")],
+            session_active: 3,
+            last_dir: Some(PathBuf::from("/other")),
+            remember_view_per_folder: true,
+            view_mode: ViewMode::Grid,
+            ..Default::default()
+        };
+        incoming.folder_views.insert(PathBuf::from("/other"), ViewMode::Grid);
+
+        let merged = local.with_shared_from(&incoming, false);
+        assert_eq!(merged.theme, "nord");
+        assert_eq!(merged.opacity, 80);
+        assert_eq!(merged.session_tabs, local.session_tabs);
+        assert_eq!(merged.session_active, local.session_active);
+        assert_eq!(merged.last_dir, local.last_dir);
+        assert_eq!(merged.folder_views, local.folder_views);
+        assert_eq!(merged.view_mode, ViewMode::List);
     }
 }

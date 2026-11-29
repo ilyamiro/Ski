@@ -656,6 +656,8 @@ pub struct SkiApp {
     // Persisted preferences, and what the next frame has to re-apply to egui
     pub(crate) settings: Settings,
     pub(crate) saved_settings: Settings,
+    /// True while the settings file on disk could not be read or parsed, so background sync does not overwrite it.
+    pub(crate) settings_unreadable: bool,
     pub(crate) system_theme: SerpantinumTheme,
     /// Follows the files a theme comes from; `None` when none could be watched.
     theme_watch: Option<crate::theme_watch::ThemeWatch>,
@@ -834,6 +836,7 @@ impl SkiApp {
             admin_launch: None,
             saved_settings: settings.clone(),
             settings,
+            settings_unreadable: false,
             system_theme: SerpantinumTheme::load(),
             theme_watch: crate::theme_watch::ThemeWatch::new(ctx),
             settings_watch: crate::settings_watch::SettingsWatch::new(ctx),
@@ -1634,20 +1637,37 @@ impl SkiApp {
     /// as if each changed setting had been switched in the Settings window.
     fn reload_settings_file(&mut self) {
         let new = match Settings::read() {
-            Some(Ok(new)) => new,
-            Some(Err(err)) => return self.set_toast(trf("Settings file has an error: {}", &[&err])),
-            None => return,
+            Some(Ok(new)) => {
+                self.settings_unreadable = false;
+                new
+            }
+            Some(Err(err)) => {
+                self.settings_unreadable = true;
+                return self.set_toast(trf("Settings file has an error: {}", &[&err]));
+            }
+            None => {
+                self.settings_unreadable = false;
+                return;
+            }
         };
-        // Ski's own saves come back here too; `saved_settings` is what the file held after the last one
-        if new == self.saved_settings {
+        let is_chooser = self.chooser.is_some();
+        // Ski's own saves come back here too, and another window writing only its session/view
+        // state must not overwrite our open tabs or start a write-back ping-pong loop.
+        if new == self.saved_settings || new.same_preferences(&self.saved_settings, is_chooser) {
             return;
         }
-        let old = std::mem::replace(&mut self.saved_settings, new.clone());
-        self.settings = new;
+        let saved = self.saved_settings.with_shared_from(&new, is_chooser);
+        let merged = self.settings.with_shared_from(&new, is_chooser);
+        let old = std::mem::replace(&mut self.saved_settings, saved);
+        self.settings = merged;
         let s = &self.settings;
 
         // The file dialog keeps its own view, apart from the main window's
-        self.view_mode = if self.chooser.is_some() { s.chooser_view_mode } else { s.view_mode };
+        if is_chooser {
+            self.view_mode = s.chooser_view_mode;
+        } else if !s.remember_view_per_folder || !old.remember_view_per_folder {
+            self.view_mode = s.folder_views.get(&self.current_path).copied().filter(|_| s.remember_view_per_folder).unwrap_or(s.view_mode);
+        }
         self.sort_by = s.sort_by;
         self.sort_order = s.sort_order;
         self.show_hidden = s.show_hidden;
@@ -1839,8 +1859,16 @@ impl SkiApp {
             ..self.settings.clone()
         };
         if current != self.saved_settings {
-            current.save();
-            self.saved_settings = current;
+            if self.settings_unreadable {
+                return;
+            }
+            match current.save_changes(&self.saved_settings, false) {
+                Ok(()) => self.saved_settings = current,
+                Err(err) => {
+                    self.settings_unreadable = true;
+                    self.set_toast(trf("Settings file has an error: {}", &[&err]));
+                }
+            }
         }
     }
 
