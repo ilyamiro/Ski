@@ -305,7 +305,7 @@ impl Properties {
     }
 }
 
-fn describe(item: &FileItem) -> String {
+pub(crate) fn describe(item: &FileItem) -> String {
     let base = if item.is_dir {
         tr("Folder").to_owned()
     } else {

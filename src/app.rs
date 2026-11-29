@@ -3737,6 +3737,7 @@ impl SkiApp {
                         file_row(ui, idx, item, &self.theme, selected, is_cut, should_scroll, thumb, hint.as_deref(), &self.columns, &self.settings.column_widths, row_height)
                     })
                     .inner;
+                let resp = item_tooltip(resp, item);
                 plugin_ui::paint_marks(ui, &self.theme, &self.plugins.marks(item), egui::pos2(resp.rect.left() + 38.0, resp.rect.center().y + 9.0), egui::pos2(resp.rect.left() + 13.0, resp.rect.center().y + 12.0));
                 let mods = ui.input(|i| i.modifiers);
                 if resp.clicked() {
@@ -3839,6 +3840,7 @@ impl SkiApp {
                             file_tile(ui, idx, item, &self.theme, selected, is_cut, should_scroll, thumb, grid_size, grid_lines)
                         })
                         .inner;
+                    let resp = item_tooltip(resp, item);
                     item_rects.push((idx, resp.rect));
                     plugin_ui::paint_marks(ui, &self.theme, &self.plugins.marks(item), egui::pos2(resp.rect.right() - 12.0, resp.rect.top() + 12.0), egui::pos2(resp.rect.left() + 14.0, resp.rect.top() + 12.0));
                     let mods = ui.input(|i| i.modifiers);
@@ -6615,6 +6617,27 @@ fn paint_badge(ui: &egui::Ui, theme: &SerpantinumTheme, badge: Badge, center: eg
     painter.circle_filled(center, 8.0, theme.base);
     painter.circle_filled(center, 6.5, color);
     painter.text(center, egui::Align2::CENTER_CENTER, badge.letter, egui::FontId::proportional(9.5), theme.base);
+}
+
+/// Hovering a file or folder shows its full name, which a tile or row may have cut short, with its
+/// type, size and when it was last changed.
+fn item_tooltip(resp: egui::Response, item: &FileItem) -> egui::Response {
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(360.0);
+        ui.add(egui::Label::new(egui::RichText::new(&item.name).strong()).wrap());
+        egui::Grid::new("item_tooltip").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
+            let rows = [
+                (tr("Type"), crate::fs::props::describe(item)),
+                (tr("Size"), item.formatted_size()),
+                (tr("Modified"), crate::fs::props::format_datetime(item.modified)),
+            ];
+            for (label, value) in rows {
+                ui.weak(label);
+                ui.label(value);
+                ui.end_row();
+            }
+        });
+    })
 }
 
 /// Thumbnail for a row: the image itself, or a folder's custom icon.
