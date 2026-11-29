@@ -53,7 +53,7 @@ fn open_window(mut request: instance::Request) -> eframe::Result {
     let args = std::mem::take(&mut request.args);
     let chooser = if args.iter().any(|a| a == "--chooser") { chooser::Spec::parse(&args) } else { None };
 
-    let settings = settings::Settings::load();
+    let (settings, settings_error) = settings::Settings::load_or_report();
     i18n::set_language(i18n::resolve(&settings.language));
     ui::theme::reload_user_themes();
     let theme = SerpantinumTheme::from_settings(&settings);
@@ -155,6 +155,9 @@ fn open_window(mut request: instance::Request) -> eframe::Result {
             let mut app = SkiApp::new(initial_path, theme, settings, &cc.egui_ctx);
             if fs::admin::is_admin() {
                 app.set_toast(i18n::tr("Running as administrator. Changes to settings are not saved."));
+            } else if let Some(err) = settings_error {
+                app.settings_unreadable = true;
+                app.set_toast(i18n::trf("Settings file has an error: {}", &[&err]));
             }
             if let Some((paths, active)) = session.filter(|_| chooser.is_none()) {
                 app.restore_tabs(&paths, active);

@@ -350,8 +350,13 @@ impl SkiApp {
         self.settings.show_hidden = self.show_hidden;
         self.settings.folders_first = self.folders_first;
         self.settings.columns = self.columns.clone();
-        self.settings.save();
-        self.saved_settings = self.settings.clone();
+        match self.settings.save_changes(&self.saved_settings, true) {
+            Ok(()) => {
+                self.settings_unreadable = false;
+                self.saved_settings = self.settings.clone();
+            }
+            Err(err) => self.set_toast(crate::i18n::trf("Settings file has an error: {}", &[&err])),
+        }
     }
 
     /// The name of the category that is open, for the window's header.
