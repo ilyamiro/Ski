@@ -1,4 +1,4 @@
-//! Crash- and race-safe writes for Ski's own configuration and cache files.
+//! Race-safe writes for Ski's own configuration and cache files.
 //!
 //! Files are written to a unique sibling temporary path in the same directory and moved into place
 //! with `rename`, so concurrent readers always see a complete file instead of an empty or truncated
@@ -64,7 +64,9 @@ pub(crate) fn write(file: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
     if let Ok(meta) = std::fs::metadata(&target) {
         let _ = out.set_permissions(meta.permissions());
     }
-    let res = out.write_all(bytes.as_ref()).and_then(|()| out.sync_data());
+    // No fsync: saves run on the UI thread on every folder change, and the rename alone is what
+    // keeps other windows from reading a half-written file
+    let res = out.write_all(bytes.as_ref());
     drop(out);
     let res = res.and_then(|()| std::fs::rename(&tmp, &target));
     if res.is_err() {
