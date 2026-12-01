@@ -1567,22 +1567,23 @@ impl SkiApp {
         if self.menu_entries(&target).iter().all(Vec::is_empty) {
             return;
         }
-        let label_rx = match &target {
-            MenuTarget::Item(item) if !item.is_dir => {
-                let (tx, rx) = mpsc::channel();
-                let path = item.path.clone();
-                let chosen = self.open_overrides.get(&path).cloned();
-                let ctx = ctx.clone();
-                std::thread::spawn(move || {
-                    let id = chosen.or_else(|| apps::default_for(&apps::mime_of(&path)));
-                    let label = id.and_then(|id| apps::installed().iter().find(|a| a.id == id).map(|a| trf("Open with {}", &[&a.name])));
-                    let _ = tx.send(label);
-                    ctx.request_repaint();
-                });
-                Some(rx)
-            }
+        let open_with_path = match &target {
+            MenuTarget::Item(item) if !item.is_dir => Some(item.path.clone()),
+            MenuTarget::Pin(path) if path.is_file() => Some(path.clone()),
             _ => None,
         };
+        let label_rx = open_with_path.map(|path| {
+            let (tx, rx) = mpsc::channel();
+            let chosen = self.open_overrides.get(&path).cloned();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let id = chosen.or_else(|| apps::default_for(&apps::mime_of(&path)));
+                let label = id.and_then(|id| apps::installed().iter().find(|a| a.id == id).map(|a| trf("Open with {}", &[&a.name])));
+                let _ = tx.send(label);
+                ctx.request_repaint();
+            });
+            rx
+        });
         material::reset_anim(ctx, egui::Id::unique("context_menu_anim"), 0.0);
         self.menu = Some(ContextMenu { pos, target, open_label: None, label_rx });
     }
@@ -4814,8 +4815,12 @@ impl SkiApp {
         });
     }
 
+    fn item_menu_kind(item: &FileItem) -> MenuKind {
+        if item.is_dir { MenuKind::Folder } else { MenuKind::File }
+    }
+
     fn menu_entries(&self, target: &MenuTarget) -> Vec<Vec<MenuEntry>> {
-        let mut groups = self.menu_entries_all(target);
+        let (mut groups, kind, mut trailing) = self.menu_entries_all(target);
         if let MenuTarget::Item(item) = target
             && !self.in_trash()
             && let Some(group) = self.plugin_menu_group(item)
@@ -4826,16 +4831,14 @@ impl SkiApp {
         for group in &mut groups {
             self.retain_allowed(group);
         }
-        let kind = match target {
-            MenuTarget::Item(item) if item.is_dir => Some(MenuKind::Folder),
-            MenuTarget::Item(_) => Some(MenuKind::File),
-            MenuTarget::Folder => Some(MenuKind::Background),
-            _ => None,
-        };
-        if let Some(kind) = kind
-            && !self.in_trash()
-        {
+        if let Some(tail) = &mut trailing {
+            self.retain_allowed(tail);
+        }
+        if let Some(kind) = kind {
             customize_menu(&mut groups, self.settings.context_menus.get(kind), kind);
+        }
+        if let Some(tail) = trailing.filter(|t| !t.is_empty()) {
+            groups.push(tail);
         }
         groups
     }
@@ -4866,7 +4869,7 @@ impl SkiApp {
         (!entries.is_empty()).then_some(entries)
     }
 
-    fn menu_entries_all(&self, target: &MenuTarget) -> Vec<Vec<MenuEntry>> {
+    fn menu_entries_all(&self, target: &MenuTarget) -> (Vec<Vec<MenuEntry>>, Option<MenuKind>, Option<Vec<MenuEntry>>) {
         // Folders that already sit in the sidebar cannot be pinned again
         let pin_entry = |path: &PathBuf| -> Option<MenuEntry> {
             if self.pins.contains(path) {
@@ -4969,7 +4972,9 @@ impl SkiApp {
             groups.push(info);
             groups
         };
-        match target {
+        let mut kind = None;
+        let mut trailing = None;
+        let groups = match target {
             MenuTarget::Item(item) if in_trash => {
                 let paths: Vec<PathBuf> = self.menu_group(item).into_iter().map(|i| i.path).collect();
                 // The trash keeps a record only for what was deleted directly; search results can be inside those
@@ -4987,6 +4992,7 @@ impl SkiApp {
                 ]
             }
             MenuTarget::Item(item) if self.menu_group(item).len() > 1 => {
+                kind = Some(Self::item_menu_kind(item));
                 let group = self.menu_group(item);
                 let paths: Vec<PathBuf> = group.iter().map(|i| i.path.clone()).collect();
                 let archives = group.iter().any(|i| !i.is_dir && ops::is_archive(&i.path));
@@ -5000,47 +5006,53 @@ impl SkiApp {
                 groups.push(info);
                 groups
             }
-            MenuTarget::Item(item) => single_groups(item, false, false),
+            MenuTarget::Item(item) => {
+                kind = Some(Self::item_menu_kind(item));
+                single_groups(item, false, false)
+            }
             MenuTarget::Folder if in_trash => vec![
                 vec![(icons::DELETE_FOREVER, tr("Empty trash"), MenuAction::EmptyTrash)],
                 vec![(icons::SELECT_ALL, tr("Select all"), MenuAction::SelectAll)],
                 vec![(icons::REFRESH, tr("Refresh"), MenuAction::Refresh)],
             ],
-            MenuTarget::Folder => vec![
+            MenuTarget::Folder => {
+                kind = Some(MenuKind::Background);
                 vec![
-                    (icons::FILE_PLUS, tr("New file"), MenuAction::NewFile),
-                    (icons::FOLDER_PLUS, tr("New folder"), MenuAction::NewFolder),
-                ],
-                self.plugin_folder_group().unwrap_or_default(),
-                self.history_entries(),
-                {
-                    let mut edit = Vec::new();
-                    if self.clipboard.is_some() {
-                        edit.push((icons::PASTE, tr("Paste"), MenuAction::Paste));
-                    }
-                    edit.extend(fold(icons::SELECT_ALL, tr("Select"), vec![
-                        (icons::SELECT_ALL, tr("Select all"), MenuAction::SelectAll),
-                        (icons::SELECT_INVERSE, tr("Invert selection"), MenuAction::InvertSelection),
-                        (icons::SELECT_PATTERN, tr("Select matching…"), MenuAction::SelectPattern),
-                    ]));
-                    edit
-                },
-                {
-                    let here = &self.current_path;
-                    let mut mark = vec![bookmark_entry(here)];
-                    mark.extend(pin_entry(here));
-                    mark.push(icon_entry(here));
-                    mark.push((icons::TERMINAL, tr("Open in terminal"), MenuAction::OpenTerminal(here.clone())));
-                    mark.push((icons::APPS, tr("Open with…"), MenuAction::OpenWith(here.clone())));
-                    mark.extend(admin_entry(here));
-                    mark
-                },
-                vec![(icons::REFRESH, tr("Refresh"), MenuAction::Refresh)],
-                vec![
-                    (icons::COPY, tr("Copy path"), MenuAction::CopyPath(self.current_path.clone())),
-                    (icons::INFO, tr("Properties"), MenuAction::Properties(self.current_path.clone())),
-                ],
-            ],
+                    vec![
+                        (icons::FILE_PLUS, tr("New file"), MenuAction::NewFile),
+                        (icons::FOLDER_PLUS, tr("New folder"), MenuAction::NewFolder),
+                    ],
+                    self.plugin_folder_group().unwrap_or_default(),
+                    self.history_entries(),
+                    {
+                        let mut edit = Vec::new();
+                        if self.clipboard.is_some() {
+                            edit.push((icons::PASTE, tr("Paste"), MenuAction::Paste));
+                        }
+                        edit.extend(fold(icons::SELECT_ALL, tr("Select"), vec![
+                            (icons::SELECT_ALL, tr("Select all"), MenuAction::SelectAll),
+                            (icons::SELECT_INVERSE, tr("Invert selection"), MenuAction::InvertSelection),
+                            (icons::SELECT_PATTERN, tr("Select matching…"), MenuAction::SelectPattern),
+                        ]));
+                        edit
+                    },
+                    {
+                        let here = &self.current_path;
+                        let mut mark = vec![bookmark_entry(here)];
+                        mark.extend(pin_entry(here));
+                        mark.push(icon_entry(here));
+                        mark.push((icons::TERMINAL, tr("Open in terminal"), MenuAction::OpenTerminal(here.clone())));
+                        mark.push((icons::APPS, tr("Open with…"), MenuAction::OpenWith(here.clone())));
+                        mark.extend(admin_entry(here));
+                        mark
+                    },
+                    vec![(icons::REFRESH, tr("Refresh"), MenuAction::Refresh)],
+                    vec![
+                        (icons::COPY, tr("Copy path"), MenuAction::CopyPath(self.current_path.clone())),
+                        (icons::INFO, tr("Properties"), MenuAction::Properties(self.current_path.clone())),
+                    ],
+                ]
+            }
             MenuTarget::Main => vec![
                 vec![(icons::NEW_WINDOW, tr("New window"), MenuAction::NewWindow), (icons::NEW_TAB, tr("New tab"), MenuAction::NewTab)],
                 vec![(icons::LAN_CONNECT, tr("Connect to server…"), MenuAction::ConnectToServer)],
@@ -5067,14 +5079,15 @@ impl SkiApp {
             ],
             MenuTarget::Sidebar => vec![self.sidebar_entries(None)],
             MenuTarget::Place(path, place) => {
-                let mut groups = match FileItem::from_path(path) {
-                    Some(item) => single_groups(&item, false, true),
+                // Keep sidebar visibility actions as a trailing group outside file/folder layout customization.
+                trailing = place.map(|p| self.sidebar_entries(Some(p)));
+                match FileItem::from_path(path) {
+                    Some(item) => {
+                        kind = Some(Self::item_menu_kind(&item));
+                        single_groups(&item, false, true)
+                    }
                     None => vec![vec![(icons::OPEN, tr("Open"), MenuAction::OpenPath(path.clone()))]],
-                };
-                if place.is_some() {
-                    groups.push(self.sidebar_entries(*place));
                 }
-                groups
             }
             MenuTarget::Drive(drive, name, mount) => {
                 let (dev, name) = (drive.dev.clone(), name.clone());
@@ -5107,10 +5120,14 @@ impl SkiApp {
                 self.sidebar_entries(Some(SidebarPlace::ConnectToServer)),
             ],
             MenuTarget::Pin(path) => match FileItem::from_path(path) {
-                Some(item) => single_groups(&item, true, false),
+                Some(item) => {
+                    kind = Some(Self::item_menu_kind(&item));
+                    single_groups(&item, true, false)
+                }
                 None => vec![vec![(icons::PIN_OFF, tr("Unpin from sidebar"), MenuAction::Unpin(path.clone()))]],
             },
-        }
+        };
+        (groups, kind, trailing)
     }
 
     /// The sidebar's own entries of a menu opened on it: hiding (or, while the hidden places are
@@ -6826,6 +6843,117 @@ mod tests {
         let config = MenuConfig { hidden: vec![K::OpenInNewWindow], ..Default::default() };
         customize_menu(&mut groups, &config, MenuKind::Folder);
         assert_eq!(labels(&groups), vec![vec!["Open in new tab"]]);
+    }
+
+    #[test]
+    fn sidebar_place_and_pin_menus_follow_context_menu_settings() {
+        use crate::settings::{default_menu_layout, MenuConfig, MenuKey as K, MenuNode, SubmenuId};
+        let work = std::env::temp_dir().join(format!("ski_sidebar_menu_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        let place_dir = work.join("Downloads");
+        let pinned_dir = work.join("PinnedFolder");
+        let pinned_file = work.join("pinned.txt");
+        std::fs::create_dir_all(&place_dir).unwrap();
+        std::fs::create_dir_all(&pinned_dir).unwrap();
+        std::fs::write(&pinned_file, "note").unwrap();
+
+        let mut folder_layout = default_menu_layout(MenuKind::Folder);
+        // Move Bookmark and Pin inside MoreActions so layout differs from the built-in default.
+        for grp in &mut folder_layout {
+            grp.retain(|n| !matches!(n, MenuNode::Entry(K::Bookmark | K::Pin)));
+            for node in grp.iter_mut() {
+                if let MenuNode::Submenu(SubmenuId::MoreActions, keys) = node {
+                    keys.extend([K::Bookmark, K::Pin]);
+                }
+            }
+        }
+        let mut settings = Settings::default();
+        settings.context_menus.folder = MenuConfig {
+            hidden: vec![K::CustomIconImage, K::CustomIconGlyph, K::Copy, K::Rename],
+            layout: folder_layout,
+            custom_groups: Vec::new(),
+        };
+        settings.context_menus.file = MenuConfig {
+            hidden: vec![K::Copy, K::Cut, K::UseAsFolderIcon, K::DeleteForever],
+            layout: Vec::new(),
+            custom_groups: Vec::new(),
+        };
+
+        let ctx = egui::Context::default();
+        let mut app = SkiApp::new(work.clone(), SerpantinumTheme::default(), settings, &ctx);
+        app.pins = vec![pinned_dir.clone(), pinned_file.clone()];
+        app.bookmarks = vec![place_dir.clone(), pinned_dir.clone()];
+
+        // Sidebar Place uses the Folder config and keeps sidebar-management actions last.
+        let place_groups = app.menu_entries(&MenuTarget::Place(place_dir.clone(), Some(SidebarPlace::Downloads)));
+        let place_labels = labels(&place_groups);
+        let place_flat: Vec<&str> = place_labels.iter().flat_map(|g| g.iter().map(String::as_str)).collect();
+        assert!(!place_flat.iter().any(|&l| l == tr("Copy") || l == tr("Rename") || l.starts_with(tr("Custom icon"))));
+        let expected_more_place = format!("{}[", tr("More actions"));
+        assert!(
+            place_flat.iter().any(|l| l.starts_with(&expected_more_place) && l.contains(tr("Remove from bookmarks"))),
+            "expected Bookmark moved into More actions for Place: {place_labels:?}"
+        );
+        let last_group = place_labels.last().expect("trailing sidebar group");
+        assert!(last_group.iter().any(|l| l == tr("Hide from sidebar")), "sidebar entries must stay last: {place_labels:?}");
+        assert!(last_group.iter().any(|l| l == tr("Sidebar settings…")), "{place_labels:?}");
+        assert!(!last_group.iter().any(|l| l == tr("Properties")), "{place_labels:?}");
+
+        // Pinned folder uses Folder config and keeps contextual labels ("Unpin from sidebar", "Remove from bookmarks").
+        let pin_dir_groups = app.menu_entries(&MenuTarget::Pin(pinned_dir.clone()));
+        let pin_dir_flat: Vec<String> = labels(&pin_dir_groups).concat();
+        assert!(!pin_dir_flat.iter().any(|l| l == tr("Copy") || l == tr("Rename") || l.starts_with(tr("Custom icon"))));
+        assert!(
+            pin_dir_flat.iter().any(|l| l.starts_with(&expected_more_place) && l.contains(tr("Unpin from sidebar")) && l.contains(tr("Remove from bookmarks"))),
+            "expected Pin/Bookmark moved inside More actions for pinned dir: {pin_dir_flat:?}"
+        );
+
+        // Pinned file uses File config.
+        let pin_file_groups = app.menu_entries(&MenuTarget::Pin(pinned_file.clone()));
+        let pin_file_flat: Vec<String> = labels(&pin_file_groups).concat();
+        for hidden in [tr("Copy"), tr("Cut"), tr("Use as folder icon"), tr("Delete permanently")] {
+            assert!(!pin_file_flat.iter().any(|l| l == hidden), "{hidden} should be hidden for pinned file: {pin_file_flat:?}");
+        }
+        assert!(pin_file_flat.iter().any(|l| l == tr("Show in folder")), "{pin_file_flat:?}");
+        assert!(pin_file_flat.iter().any(|l| l == tr("Unpin from sidebar")), "{pin_file_flat:?}");
+
+        // Even while the active tab is inside the Trash, sidebar Place and Pin menus still honour settings.
+        if let Some(trash_dir) = trash::files_dir() {
+            app.current_path = trash_dir;
+            assert!(app.in_trash());
+            let trash_pin_flat: Vec<String> = labels(&app.menu_entries(&MenuTarget::Pin(pinned_dir.clone()))).concat();
+            assert!(!trash_pin_flat.iter().any(|l| l == tr("Copy") || l == tr("Rename")));
+            let trash_place_labels = labels(&app.menu_entries(&MenuTarget::Place(place_dir.clone(), Some(SidebarPlace::Downloads))));
+            assert!(!trash_place_labels.concat().iter().any(|l| l == tr("Copy")));
+            assert!(trash_place_labels.last().is_some_and(|g| g.iter().any(|l| l == tr("Hide from sidebar"))));
+        }
+
+        // Hiding Open/ShowInFolder must not strip navigation menus (View, TrashPlace),
+        // and hiding every folder entry still leaves sidebar controls on built-in Place entries.
+        app.current_path = work.clone();
+        let all_keys = [
+            K::Open, K::OpenInNewTab, K::OpenInNewWindow, K::OpenTerminal, K::OpenAsAdmin, K::OpenWith,
+            K::ShowInFolder, K::Bookmark, K::Pin, K::CustomIconImage, K::CustomIconGlyph, K::Copy, K::Cut,
+            K::Rename, K::Trash, K::DeleteForever, K::CopyTo, K::MoveTo, K::Duplicate, K::CreateLink,
+            K::Compress, K::ExtractHere, K::ExtractTo, K::CalculateSize, K::CopyPath, K::Properties,
+        ];
+        app.settings.context_menus.folder = MenuConfig { hidden: all_keys.to_vec(), ..Default::default() };
+        assert!(app.menu_entries(&MenuTarget::Pin(pinned_dir)).iter().all(Vec::is_empty));
+        let place_only_sidebar = labels(&app.menu_entries(&MenuTarget::Place(place_dir.clone(), Some(SidebarPlace::Downloads))));
+        assert!(place_only_sidebar.concat().iter().any(|l| l == tr("Hide from sidebar")));
+        let view_labels = labels(&app.menu_entries(&MenuTarget::View(SidebarPlace::Bookmarks, PathBuf::from(BOOKMARKS_PATH))));
+        assert!(view_labels.concat().iter().any(|l| l == tr("Open")));
+
+        // In chooser mode, retain_allowed filters before customize_menu runs on Place entries too.
+        app.settings.context_menus.folder = MenuConfig { hidden: vec![K::Properties], layout: Vec::new(), custom_groups: Vec::new() };
+        app.chooser = crate::chooser::Spec::parse(&["--chooser".into()]).map(crate::chooser::Chooser::new);
+        let chooser_place_labels = labels(&app.menu_entries(&MenuTarget::Place(place_dir, Some(SidebarPlace::Downloads))));
+        let chooser_flat = chooser_place_labels.concat();
+        assert!(!chooser_flat.iter().any(|l| l == tr("Properties") || l == tr("Duplicate") || l == tr("Open in new window")));
+        assert!(chooser_flat.iter().any(|l| l == tr("Open in new tab")));
+        assert!(chooser_place_labels.last().is_some_and(|g| g.iter().any(|l| l == tr("Hide from sidebar"))));
+
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     /// "Always" measures the folders of the listing, the selection's status line adds them up, and
