@@ -6060,19 +6060,28 @@ impl SkiApp {
             let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dest.display().to_string());
             // Choosing an icon needs an image; a destination can always be the open folder
             let ready = icon_for.is_none() || picker.chosen.as_ref().is_some_and(|c| !c.is_dir());
-            ui.horizontal(|ui| {
-                if icon_for.is_some() {
-                    let text = if ready { trf("Icon for {}: “{}”", &[&what, &name]) } else { trf("Choose an image for {}", &[&what]) };
-                    ui.label(egui::RichText::new(text).size(material::FONT_BODY).color(theme.text));
-                } else {
-                    ui.label(egui::RichText::new(trf("{} {} to", &[&verb, &what])).size(material::FONT_CAPTION).color(theme.subtext1));
-                    ui.label(egui::RichText::new(format!("“{name}”")).size(material::FONT_BODY).color(theme.text));
+            // The buttons first, so a long name or a narrow window (a tiled one) shortens the text, never them
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                confirmed |= material::button(ui, "pk_go", Some(icons::CHECK), verb, &theme, ButtonKind::Filled, ready).clicked() && ready;
+                cancelled |= material::button(ui, "pk_cancel", None, tr("Cancel"), &theme, ButtonKind::Text, true).clicked();
+                if has_icon {
+                    reset |= material::button(ui, "pk_reset", None, tr("Reset"), &theme, ButtonKind::Text, true).clicked();
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    confirmed |= material::button(ui, "pk_go", Some(icons::CHECK), verb, &theme, ButtonKind::Filled, ready).clicked() && ready;
-                    cancelled |= material::button(ui, "pk_cancel", None, tr("Cancel"), &theme, ButtonKind::Text, true).clicked();
-                    if has_icon {
-                        reset |= material::button(ui, "pk_reset", None, tr("Reset"), &theme, ButtonKind::Text, true).clicked();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if icon_for.is_some() {
+                        let text = if ready { trf("Icon for {}: “{}”", &[&what, &name]) } else { trf("Choose an image for {}", &[&what]) };
+                        ui.add(egui::Label::new(egui::RichText::new(text).size(material::FONT_BODY).color(theme.text)).truncate());
+                    } else {
+                        // The destination keeps at least half of the room; what is moved gets the rest
+                        let room = ui.available_width();
+                        let dest = egui::RichText::new(format!("“{name}”")).size(material::FONT_BODY).color(theme.text);
+                        let dest_width = egui::WidgetText::from(dest.clone()).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body).size().x;
+                        let caption_room = (room - dest_width.min(room / 2.0) - ui.spacing().item_spacing.x).max(0.0);
+                        ui.scope(|ui| {
+                            ui.set_max_width(caption_room);
+                            ui.add(egui::Label::new(egui::RichText::new(trf("{} {} to", &[&verb, &what])).size(material::FONT_CAPTION).color(theme.subtext1)).truncate());
+                        });
+                        ui.add(egui::Label::new(dest).truncate());
                     }
                 });
             });
