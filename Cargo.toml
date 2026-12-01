@@ -48,6 +48,10 @@ codegen-units = 16
 [profile.dev.package."*"]
 opt-level = 3
 
+# Patch eframe so GlutinWindowContext::resize calls gl_surface.resize before make_current on Wayland
+[patch.crates-io]
+eframe = { path = "vendor/eframe" }
+
 # .deb and .rpm are built by .github/workflows/release.yml after packaging/stage.sh has laid out target/stage.
 # The graphics libraries are loaded at run time, so the dependency lists are written out by hand.
 [package.metadata.deb]

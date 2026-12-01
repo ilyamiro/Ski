@@ -8,6 +8,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY assets ./assets
+COPY vendor ./vendor
 RUN cargo build --release --locked
 
 FROM debian:bookworm-slim

@@ -23,6 +23,7 @@ let
       ../Cargo.lock
       ../src
       ../assets
+      ../vendor
     ];
   };
 
@@ -45,6 +46,7 @@ let
     mkdir -p $out/src
     cp ${depsManifest} $out/Cargo.toml
     cp ${depsLock} $out/Cargo.lock
+    cp -r ${../vendor} $out/vendor
     echo 'fn main() {}' > $out/src/main.rs
   '';
 
