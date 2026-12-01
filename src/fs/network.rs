@@ -624,12 +624,24 @@ pub fn completions(text: &str) -> Option<Vec<String>> {
 // Connecting
 // ---------------------------------------------------------------------------------------------
 
+/// What a login prompt is asking for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginKind {
+    /// Account password (and possibly user name / domain).
+    Password,
+    /// Passphrase to unlock a local SSH private key (never stored as an account password).
+    KeyPassphrase,
+    /// Account password after SSH agent keys were refused (`sshfs` fallback).
+    PasswordAfterKeys,
+}
+
 /// A question the server asks while connecting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Prompt {
-    /// The server wants an account. `user` is the name it suggests; `fixed_user` is set when the
-    /// name is already decided and only the password is asked for. `retry` follows a refused password.
-    Login { user: Option<String>, domain: Option<String>, fixed_user: bool, anonymous: bool, retry: bool },
+    /// The server wants an account (or an SSH key's passphrase). `user` is the name it suggests;
+    /// `fixed_user` is set when the name is already decided and only the secret is asked for.
+    /// `retry` follows a refused secret.
+    Login { user: Option<String>, domain: Option<String>, fixed_user: bool, anonymous: bool, retry: bool, kind: LoginKind },
     /// A choice, such as whether to trust a server never seen before. The first choice goes ahead.
     Question { message: String, choices: Vec<String> },
 }
@@ -656,7 +668,7 @@ pub enum Progress {
 pub fn connect(address: Address, password: Option<String>, report: impl Fn(Progress) + Send + 'static) -> mpsc::Sender<Reply> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut session = Session { report: Box::new(report), replies: rx, preset: password, tried_saved: false, refused: 0, used: None, remember: false };
+        let mut session = Session { report: Box::new(report), replies: rx, preset: password, tried_saved: false, refused: 0, passphrase_refused: 0, used: None, remember: false };
         let result = session.run(&address);
         if result.is_ok() {
             session.keep_password(&address);
@@ -700,6 +712,9 @@ struct Session {
     tried_saved: bool,
     /// How many accounts the server refused.
     refused: usize,
+    /// How many SSH key passphrases were refused (tracked apart so falling back to an account
+    /// password does not show a false retry error).
+    passphrase_refused: usize,
     /// The account of the last attempt, saved once it worked when `remember`.
     used: Option<Login>,
     remember: bool,
@@ -728,7 +743,7 @@ impl Session {
 
     /// An account for `address`: one typed into the address, then a saved one, then the person's answer.
     /// `user` is what the server suggests; `fixed_user` means the server only asks for a password.
-    fn login(&mut self, address: &Address, user: Option<String>, domain: Option<String>, fixed_user: bool) -> Option<Account> {
+    fn login(&mut self, address: &Address, user: Option<String>, domain: Option<String>, fixed_user: bool, kind: LoginKind) -> Option<Account> {
         let user = user.or_else(|| address.user.clone());
         if let Some(password) = self.preset.take() {
             return Some(Account::Login(Login { user: user.unwrap_or_default(), domain: domain.or_else(|| address.domain.clone()).unwrap_or_default(), password }));
@@ -746,6 +761,7 @@ impl Session {
             fixed_user,
             anonymous: address.scheme.allows_anonymous(),
             retry: self.refused > 0,
+            kind,
         };
         match self.ask(prompt) {
             Reply::Login { user, domain, password, remember } => {
@@ -757,9 +773,29 @@ impl Session {
         }
     }
 
+    /// Ask for an SSH private key's passphrase. Never consults or stores server account passwords.
+    fn ask_passphrase(&mut self) -> Option<String> {
+        let prompt = Prompt::Login {
+            user: None,
+            domain: None,
+            fixed_user: true,
+            anonymous: false,
+            retry: self.passphrase_refused > 0,
+            kind: LoginKind::KeyPassphrase,
+        };
+        match self.ask(prompt) {
+            Reply::Login { password, .. } => Some(password),
+            _ => None,
+        }
+    }
+
+    fn login_to_keep(&self) -> Option<&Login> {
+        self.used.as_ref().filter(|_| self.remember)
+    }
+
     /// Keep the password that worked, if the person asked for that.
     fn keep_password(&self, address: &Address) {
-        let Some(login) = self.used.as_ref().filter(|_| self.remember) else { return };
+        let Some(login) = self.login_to_keep() else { return };
         let address = Address { user: Some(login.user.clone()).filter(|u| !u.is_empty()), domain: Some(login.domain.clone()).filter(|d| !d.is_empty()), ..address.root() };
         if crate::fs::secrets::store(&address, &login.user, &login.domain, &login.password).is_err() {
             // Without a keyring the password lasts until Ski closes
@@ -837,6 +873,16 @@ impl Session {
                         break;
                     }
                 },
+                GioPrompt::Password if is_passphrase_message(&message) => match self.ask_passphrase() {
+                    Some(passphrase) => {
+                        self.passphrase_refused += 1;
+                        passphrase
+                    }
+                    None => {
+                        outcome = Some(Err(Failure::Cancelled));
+                        break;
+                    }
+                },
                 GioPrompt::User(_) | GioPrompt::Domain(_) | GioPrompt::Password => {
                     if entering.is_none() {
                         let (suggested, fixed) = match &prompt {
@@ -847,7 +893,7 @@ impl Session {
                             GioPrompt::Domain(default) => default.clone(),
                             _ => None,
                         };
-                        match self.login(address, suggested.clone(), domain, fixed) {
+                        match self.login(address, suggested.clone(), domain, fixed, LoginKind::Password) {
                             None => {
                                 outcome = Some(Err(Failure::Cancelled));
                                 break;
@@ -893,6 +939,7 @@ impl Session {
         if status.success() || errors.contains("already mounted") {
             // Whatever was asked last was accepted
             self.refused = 0;
+            self.passphrase_refused = 0;
             return Ok(Attempt::Mounted);
         }
         let message = clean_gio_error(&errors);
@@ -948,6 +995,7 @@ impl Session {
     fn sshfs(&mut self, root: &Address, point: &Path) -> Result<Option<String>, Failure> {
         self.check_host_key(root)?;
         let mut login = self.take_initial_login(root);
+        let mut keys_failed = false;
         loop {
             let user = login.as_ref().map(|l| l.user.clone()).filter(|u| !u.is_empty()).or_else(|| root.user.clone());
             let target = match &user {
@@ -973,8 +1021,11 @@ impl Session {
             }
             if login.is_some() {
                 self.refused += 1;
+            } else {
+                keys_failed = true;
             }
-            login = match self.login(root, user, None, false) {
+            let kind = if keys_failed && self.refused == 0 { LoginKind::PasswordAfterKeys } else { LoginKind::Password };
+            login = match self.login(root, user, None, false, kind) {
                 Some(Account::Login(l)) => Some(l),
                 _ => return Err(Failure::Cancelled),
             };
@@ -1021,7 +1072,7 @@ impl Session {
             if login.is_some() || anonymous {
                 self.refused += 1;
             }
-            match self.login(root, user, domain, false) {
+            match self.login(root, user, domain, false, LoginKind::Password) {
                 Some(Account::Login(l)) => {
                     login = Some(l);
                     anonymous = false;
@@ -1108,6 +1159,15 @@ fn parse_gio_prompt(text: &str) -> Option<(GioPrompt, String)> {
         _ => return None,
     };
     Some((prompt, message(&lines)))
+}
+
+/// Whether `message` from GVfs asks for an SSH private key's passphrase rather than the remote
+/// account's password. In GVfs `daemon/gvfsbackendsftp.c`, passphrase prompts use
+/// `Authentication Required\nEnter passphrase for secure key for “%s” on “%s”:` and
+/// `Authentication Required\nEnter passphrase for secure key for “%s”:`, whereas account
+/// passwords use `Enter password for “%s” on “%s”:` or `Enter user and password for “%s”:`.
+fn is_passphrase_message(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("enter passphrase")
 }
 
 /// The user GVfs names in "Enter password for “me” on “host”".
@@ -1689,8 +1749,68 @@ portal /run/user/1000/doc fuse.portal rw 0 0
         // Reuses the account typed for GVfs when falling back to rclone/sshfs
         let (_tx, rx) = mpsc::channel();
         let entered = Login { user: "bob".into(), domain: "WORK".into(), password: "secret".into() };
-        let mut session = Session { report: Box::new(|_| {}), replies: rx, preset: None, tried_saved: true, refused: 0, used: Some(entered.clone()), remember: true };
+        let mut session = Session { report: Box::new(|_| {}), replies: rx, preset: None, tried_saved: true, refused: 0, passphrase_refused: 0, used: Some(entered.clone()), remember: true };
         assert_eq!(session.take_initial_login(&addr("smb://nas/share").root()), Some(entered));
         assert!(session.used.is_none());
+    }
+
+    #[test]
+    fn passphrase_prompts_are_distinguished_from_passwords() {
+        // Exact prompts from GVfs daemon/gvfsbackendsftp.c
+        let pass_user_host = "Authentication Required\nEnter passphrase for secure key for “ilyamiro” on “localhost”:\nPassword: ";
+        let (prompt, message) = parse_gio_prompt(pass_user_host).unwrap();
+        assert_eq!(prompt, GioPrompt::Password);
+        assert!(is_passphrase_message(&message));
+        assert!(user_in_message(&message).is_none());
+
+        let pass_host = "Authentication Required\nEnter passphrase for secure key for “localhost”:\nPassword: ";
+        let (prompt, message) = parse_gio_prompt(pass_host).unwrap();
+        assert_eq!(prompt, GioPrompt::Password);
+        assert!(is_passphrase_message(&message));
+
+        let acct_user_host = "Authentication Required\nEnter password for “ilyamiro” on “localhost”:\nPassword: ";
+        let (prompt, message) = parse_gio_prompt(acct_user_host).unwrap();
+        assert_eq!(prompt, GioPrompt::Password);
+        assert!(!is_passphrase_message(&message));
+        assert_eq!(user_in_message(&message).as_deref(), Some("ilyamiro"));
+
+        let acct_host = "Authentication Required\nEnter user and password for “localhost”:\nUser [ilyamiro]: ";
+        let (prompt, message) = parse_gio_prompt(acct_host).unwrap();
+        assert_eq!(prompt, GioPrompt::User(Some("ilyamiro".into())));
+        assert!(!is_passphrase_message(&message));
+    }
+
+    #[test]
+    fn passphrase_is_never_reused_from_or_stored_as_account_password() {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = std::sync::Arc::clone(&seen);
+        let mut session = Session {
+            report: Box::new(move |p| {
+                if let Progress::Ask(prompt) = p {
+                    seen_clone.lock().unwrap().push(prompt);
+                }
+            }),
+            replies: reply_rx,
+            preset: Some("account-password".into()),
+            tried_saved: false,
+            refused: 0,
+            passphrase_refused: 0,
+            used: None,
+            remember: false,
+        };
+        reply_tx
+            .send(Reply::Login { user: "me".into(), domain: String::new(), password: "key-secret".into(), remember: true })
+            .unwrap();
+        assert_eq!(session.ask_passphrase().as_deref(), Some("key-secret"));
+        assert_eq!(session.preset.as_deref(), Some("account-password"), "account password must not be consumed for a passphrase");
+        assert!(session.used.is_none());
+        assert!(!session.remember);
+        assert!(session.login_to_keep().is_none(), "key passphrase must never be saved as a server password");
+        let prompts = seen.lock().unwrap();
+        assert_eq!(
+            prompts.as_slice(),
+            &[Prompt::Login { user: None, domain: None, fixed_user: true, anonymous: false, retry: false, kind: LoginKind::KeyPassphrase }]
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! Servers in the window: the Network section of the sidebar, the Connect to server, login and
 //! question dialogs, and connections that run in the background until their folder can be shown.
 use super::*;
-use crate::fs::network::{self, Address, Mount, Progress, Prompt, Reply, Server, Servers};
+use crate::fs::network::{self, Address, LoginKind, Mount, Progress, Prompt, Reply, Server, Servers};
 use std::time::{Duration, Instant};
 
 const REFRESH: Duration = Duration::from_secs(4);
@@ -250,7 +250,7 @@ impl SkiApp {
         pending.asking = true;
         let address = pending.address.clone();
         self.dialog = Some(match prompt {
-            Prompt::Login { user, domain, fixed_user: _, anonymous, retry } => Dialog::Login {
+            Prompt::Login { user, domain, fixed_user: _, anonymous, retry, kind } => Dialog::Login {
                 id,
                 server: address.name(),
                 user: user.or_else(|| address.user.clone()).unwrap_or_else(|| if address.scheme == network::Scheme::Sftp { std::env::var("USER").unwrap_or_default() } else { String::new() }),
@@ -259,9 +259,10 @@ impl SkiApp {
                 show_domain: address.scheme.has_domain(),
                 anonymous: anonymous.then(|| address.scheme.anonymous_label()),
                 retry,
-                remember: self.settings.remember_passwords,
+                remember: kind != LoginKind::KeyPassphrase && self.settings.remember_passwords,
                 reveal: false,
                 first_frame: true,
+                kind,
             },
             Prompt::Question { message, choices } => {
                 let (title, body) = describe_question(&message);
@@ -617,12 +618,22 @@ impl SkiApp {
     }
 
     pub(super) fn login_dialog_contents(&mut self, ui: &mut egui::Ui, dialog: &mut Dialog) -> bool {
-        let Dialog::Login { id, server, user, domain, password, show_domain, anonymous, retry, remember, reveal, first_frame } = dialog else { return false };
+        let Dialog::Login { id, server, user, domain, password, show_domain, anonymous, retry, remember, reveal, first_frame, kind } = dialog else { return false };
         let theme = self.theme;
         let id = *id;
-        let mut close = material::dialog_header(ui, tr("Log in"), Some(server.as_str()), &theme, "login_close");
+        let is_passphrase = *kind == LoginKind::KeyPassphrase;
+        let title = if is_passphrase { tr("Unlock SSH key") } else { tr("Log in") };
+        let subtitle = if is_passphrase { format!("{} · {}", tr("Passphrase for the SSH key"), server) } else { server.clone() };
+        let mut close = material::dialog_header(ui, title, Some(subtitle.as_str()), &theme, "login_close");
         if *retry {
-            ui.label(egui::RichText::new(tr("The server did not accept this user name or password. Try again.")).size(material::FONT_CAPTION).color(theme.red));
+            let msg = if is_passphrase {
+                tr("The passphrase was not accepted. Try again.")
+            } else {
+                tr("The server did not accept this user name or password. Try again.")
+            };
+            ui.label(egui::RichText::new(msg).size(material::FONT_CAPTION).color(theme.red));
+        } else if *kind == LoginKind::PasswordAfterKeys {
+            ui.label(egui::RichText::new(tr("Your SSH keys were not accepted. Enter the account's password.")).size(material::FONT_CAPTION).color(theme.subtext1));
         }
 
         let focus = std::mem::take(first_frame);
@@ -645,11 +656,14 @@ impl SkiApp {
             });
             (entered, frame.response.rect)
         };
-        submit |= field(ui, tr("User name"), user, "", false, focus && user.is_empty()).0;
-        if *show_domain {
-            submit |= field(ui, tr("Domain"), domain, "WORKGROUP", false, false).0;
+        if !is_passphrase {
+            submit |= field(ui, tr("User name"), user, "", false, focus && user.is_empty()).0;
+            if *show_domain {
+                submit |= field(ui, tr("Domain"), domain, "WORKGROUP", false, false).0;
+            }
         }
-        let (entered, rect) = field(ui, tr("Password"), password, "", !*reveal, focus && !user.is_empty());
+        let secret_label = if is_passphrase { tr("Key passphrase") } else { tr("Password") };
+        let (entered, rect) = field(ui, secret_label, password, "", !*reveal, focus && (is_passphrase || !user.is_empty()));
         submit |= entered;
         // The eye at the end of the password field shows what was typed
         let eye = egui::Rect::from_min_size(egui::pos2(rect.right() - 6.0 - 28.0, rect.center().y - 14.0), egui::vec2(28.0, 28.0));
@@ -658,14 +672,17 @@ impl SkiApp {
             *reveal = !*reveal;
         }
 
-        ui.add_space(2.0);
-        if material::toggle_row(ui, "login_remember", tr("Remember password"), None, &theme, *remember).clicked() {
-            *remember = !*remember;
+        if !is_passphrase {
+            ui.add_space(2.0);
+            if material::toggle_row(ui, "login_remember", tr("Remember password"), None, &theme, *remember).clicked() {
+                *remember = !*remember;
+            }
         }
 
-        let footer = material::dialog_footer(ui, &theme, FooterSpec { extra: *anonymous, ..FooterSpec::new("login", icons::LOCK_OPEN, tr("Connect")) });
+        let primary_label = if is_passphrase { tr("Unlock") } else { tr("Connect") };
+        let footer = material::dialog_footer(ui, &theme, FooterSpec { extra: *anonymous, ..FooterSpec::new("login", icons::LOCK_OPEN, primary_label) });
         if footer.primary || submit {
-            let reply = Reply::Login { user: user.trim().to_owned(), domain: domain.trim().to_owned(), password: std::mem::take(password), remember: *remember };
+            let reply = Reply::Login { user: user.trim().to_owned(), domain: domain.trim().to_owned(), password: std::mem::take(password), remember: !is_passphrase && *remember };
             self.reply(id, reply);
             return true;
         }
@@ -832,8 +849,10 @@ mod tests {
                 from_dialog: false,
                 save: false,
             });
-            app.show_prompt(1, Prompt::Login { user: Some("me".into()), domain: None, fixed_user: true, anonymous: false, retry: false });
-            assert!(matches!(app.dialog, Some(Dialog::Login { remember, .. }) if remember == remember_setting));
+            app.show_prompt(1, Prompt::Login { user: Some("me".into()), domain: None, fixed_user: true, anonymous: false, retry: false, kind: LoginKind::Password });
+            assert!(matches!(app.dialog, Some(Dialog::Login { remember, kind: LoginKind::Password, .. }) if remember == remember_setting));
+            app.show_prompt(1, Prompt::Login { user: None, domain: None, fixed_user: true, anonymous: false, retry: false, kind: LoginKind::KeyPassphrase });
+            assert!(matches!(app.dialog, Some(Dialog::Login { remember: false, kind: LoginKind::KeyPassphrase, .. })));
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

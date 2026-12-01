@@ -462,7 +462,7 @@ pub(crate) enum Dialog {
     QuickLook { item: Box<FileItem>, preview: Box<quick_look::Preview> },
     /// The address of a server to connect to; `busy` is the connection it started.
     Connect { text: String, save: bool, error: Option<String>, first_frame: bool, busy: Option<u64> },
-    /// A server asks for an account, for the connection `id`.
+    /// A server asks for an account, or the passphrase of an SSH key, for the connection `id`.
     Login {
         id: u64,
         server: String,
@@ -476,6 +476,7 @@ pub(crate) enum Dialog {
         remember: bool,
         reveal: bool,
         first_frame: bool,
+        kind: crate::fs::network::LoginKind,
     },
     /// A server asks a question, such as whether to trust its key.
     NetQuestion { id: u64, title: String, body: String, choices: Vec<String> },
