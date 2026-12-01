@@ -402,6 +402,7 @@
   "Could not unmount “{}”: {}": "无法卸载“{}”：{}",
   "Nothing to compress": "没有可压缩的内容",
   "No tool installed to unpack this kind of archive (install 7z)": "未安装可解压此类压缩包的工具（请安装 7z）",
+  "No tool installed to unpack RAR archives (install unrar, libarchive or unar)": "未安装可解压 RAR 压缩包的工具（请安装 unrar、libarchive 或 unar）",
   "Unknown": "未知",
   "Type": "类型",
   "Location": "位置",

@@ -143,6 +143,26 @@ pub fn seven_zip() -> &'static str {
     if have("7z") { "7z" } else { "7za" }
 }
 
+/// Whether the installed `7z` / `7za` was built with a RAR codec. NixOS's `p7zip`, for example,
+/// omits the unfree RAR plugin and fails on `.rar` archives.
+pub fn seven_zip_supports_rar() -> bool {
+    if !(have("7z") || have("7za")) {
+        return false;
+    }
+    let Ok(output) = Command::new(seven_zip()).arg("i").stdin(Stdio::null()).output() else {
+        return false;
+    };
+    seven_zip_info_has_rar(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn seven_zip_info_has_rar(info: &str) -> bool {
+    info.lines()
+        .skip_while(|l| !l.starts_with("Formats:"))
+        .skip(1)
+        .take_while(|l| !l.trim().is_empty())
+        .any(|l| l.split_whitespace().any(|w| w.eq_ignore_ascii_case("rar") || w.eq_ignore_ascii_case("rar5")))
+}
+
 fn run(mut command: Command) -> io::Result<()> {
     let output = command.stdin(Stdio::null()).output()?;
     if output.status.success() {
@@ -275,6 +295,8 @@ pub fn extract(archive: &Path, dest: &Path) -> io::Result<()> {
         let mut cmd = Command::new("tar");
         cmd.arg("-xf").arg(archive).arg("-C").arg(dest);
         run(cmd)
+    } else if ends(&[".rar"]) {
+        extract_rar(archive, dest)
     } else if have("7z") || have("7za") {
         let mut cmd = Command::new(seven_zip());
         let mut out = std::ffi::OsString::from("-o");
@@ -284,6 +306,51 @@ pub fn extract(archive: &Path, dest: &Path) -> io::Result<()> {
     } else {
         Err(io::Error::other(tr("No tool installed to unpack this kind of archive (install 7z)")))
     }
+}
+
+/// Unpack a `.rar` archive. Tries `unrar` first for full RAR5 support, then `bsdtar` (libarchive,
+/// free software and bundled on NixOS), then `unar`, and finally `7z` when built with RAR support.
+fn extract_rar(archive: &Path, dest: &Path) -> io::Result<()> {
+    let mut last_err = None;
+    if have("unrar") {
+        let mut target = dest.as_os_str().to_os_string();
+        if !target.as_encoded_bytes().ends_with(b"/") {
+            target.push("/");
+        }
+        let mut cmd = Command::new("unrar");
+        cmd.args(["x", "-o+", "-y", "-p-", "--"]).arg(archive).arg(target);
+        match run(cmd) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if have("bsdtar") {
+        let mut cmd = Command::new("bsdtar");
+        cmd.arg("-xf").arg(archive).arg("-C").arg(dest);
+        match run(cmd) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if have("unar") {
+        let mut cmd = Command::new("unar");
+        cmd.args(["-q", "-f", "-D", "-o"]).arg(dest).arg(archive);
+        match run(cmd) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if seven_zip_supports_rar() {
+        let mut cmd = Command::new(seven_zip());
+        let mut out = std::ffi::OsString::from("-o");
+        out.push(dest);
+        cmd.arg("x").arg("-y").arg(out).arg(archive);
+        match run(cmd) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other(tr("No tool installed to unpack RAR archives (install unrar, libarchive or unar)"))))
 }
 
 /// Extract into a fresh folder next to the archive (`<archive stem>`), returning that folder.
@@ -301,8 +368,46 @@ pub fn extract_beside(archive: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// RAR5 archive containing `a.txt` ("hello") and `d/e/b.txt` ("world!!").
+    pub(crate) const SAMPLE_RAR: &[u8] = &[
+        82, 97, 114, 33, 26, 7, 1, 0, 51, 146, 181, 229, 10, 1, 5, 6, 0, 5, 1, 1, 128, 128, 0, 18,
+        36, 186, 10, 35, 2, 3, 11, 133, 0, 4, 133, 0, 164, 131, 2, 134, 166, 16, 54, 128, 0, 1, 5,
+        97, 46, 116, 120, 116, 10, 3, 19, 110, 70, 15, 107, 48, 116, 185, 6, 104, 101, 108, 108,
+        111, 127, 212, 22, 161, 39, 2, 3, 11, 135, 0, 4, 135, 0, 164, 131, 2, 1, 17, 203, 48, 128,
+        0, 1, 9, 100, 47, 101, 47, 98, 46, 116, 120, 116, 10, 3, 19, 110, 70, 15, 107, 48, 116,
+        185, 6, 119, 111, 114, 108, 100, 33, 33, 193, 32, 233, 109, 27, 2, 3, 11, 0, 1, 0, 237,
+        131, 1, 128, 0, 1, 3, 100, 47, 101, 10, 3, 19, 110, 70, 15, 107, 48, 116, 185, 6, 139, 171,
+        213, 186, 25, 2, 3, 11, 0, 1, 0, 237, 131, 1, 128, 0, 1, 1, 100, 10, 3, 19, 110, 70, 15,
+        107, 48, 116, 185, 6, 29, 119, 86, 81, 3, 5, 4, 0,
+    ];
+
+    #[test]
+    fn seven_zip_rar_detection_reads_formats_section() {
+        let without = "7-Zip\n\nFormats:\n 0 C   F  7z  7z\n 0  Iso  iso\n\nCodecs:\n 0  Rar\n";
+        assert!(!seven_zip_info_has_rar(without));
+        let with = "7-Zip\n\nFormats:\n 0 C   F  7z  7z\n 0  Rar5  rar r00\n\nCodecs:\n";
+        assert!(seven_zip_info_has_rar(with));
+    }
+
+    #[test]
+    fn extracts_rar_archive() {
+        if !(have("unrar") || have("bsdtar") || have("unar") || seven_zip_supports_rar()) {
+            println!("skip rar extract: no RAR-capable tool on PATH");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("ski_rar_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let archive = root.join("sample.rar");
+        std::fs::write(&archive, SAMPLE_RAR).unwrap();
+        let dest = extract_beside(&archive).unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "hello");
+        assert_eq!(std::fs::read_to_string(dest.join("d/e/b.txt")).unwrap(), "world!!");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn keep_mode_lets_copies_onto_shares_without_permissions_through() {

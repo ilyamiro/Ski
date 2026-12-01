@@ -20,6 +20,7 @@ let
     fontconfig
     gnutar
     p7zip
+    libarchive
     ffmpeg-headless
   ];
 in

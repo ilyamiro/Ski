@@ -402,6 +402,7 @@
   "Could not unmount “{}”: {}": "Не вдалося відключити «{}»: {}",
   "Nothing to compress": "Немає чого стискати",
   "No tool installed to unpack this kind of archive (install 7z)": "Не встановлено інструмента для розпакування такого архіву (встановіть 7z)",
+  "No tool installed to unpack RAR archives (install unrar, libarchive or unar)": "Не встановлено інструмента для розпакування RAR-архівів (встановіть unrar, libarchive або unar)",
   "Unknown": "Невідомо",
   "Type": "Тип",
   "Location": "Розташування",

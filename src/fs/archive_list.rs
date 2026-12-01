@@ -3,8 +3,9 @@
 //! Zip is read from its central directory (instant). Tar archives are streamed, through `xz`,
 //! `bzip2` or `zstd` when compressed that way, and the listing stops after `MAX_ENTRIES` entries or
 //! `TIME_LIMIT`, since a tar has no index and reading all of a big one means unpacking it all.
-//! Everything else (7z, rar, iso, deb, rpm, ...) is listed by `7z l -slt`. Names inside an archive
-//! are untrusted: `sanitize` strips control characters before anything is drawn.
+//! Everything else (7z, iso, deb, rpm, ...) is listed by `7z l -slt`, while `.rar` uses `unrar`,
+//! `bsdtar` (libarchive), or RAR-capable `7z`. Names inside an archive are untrusted: `sanitize`
+//! strips control characters before anything is drawn.
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
@@ -98,6 +99,8 @@ pub fn list_capped(path: &Path, cap: usize, limit: Duration, cancel: &AtomicBool
         let _ = child.kill();
         let _ = child.wait();
         result.map_err(fail)?
+    } else if ends(&[".rar"]) {
+        list_rar(path, cap, deadline, cancel)?
     } else {
         list_7z(path, cap, deadline, cancel)?
     };
@@ -199,19 +202,27 @@ impl SevenZip {
     }
 }
 
-fn list_7z(path: &Path, cap: usize, deadline: Instant, cancel: &AtomicBool) -> Result<Listing, Failure> {
-    if !(ops::have("7z") || ops::have("7za")) {
-        return Err(Failure::NoTool("7z"));
-    }
-    let mut child = Command::new(ops::seven_zip())
-        .args(["l", "-slt", "--"])
-        .arg(path)
+fn stream_lines(
+    mut command: Command,
+    cap: usize,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    mut feed: impl FnMut(Option<&str>) -> usize,
+) -> Result<(Option<Cut>, Vec<String>, String), Failure> {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Failure::Other(e.to_string()))?;
     let out = child.stdout.take().ok_or_else(|| Failure::Other("no output".into()))?;
+    let err = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = err.read_to_string(&mut text);
+            text
+        })
+    });
     let (tx, rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
         for line in BufReader::new(out).split(b'\n').map_while(Result::ok) {
@@ -220,7 +231,7 @@ fn list_7z(path: &Path, cap: usize, deadline: Instant, cancel: &AtomicBool) -> R
             }
         }
     });
-    let (mut parser, mut cut, mut all_lines) = (SevenZip::default(), None, Vec::new());
+    let (mut cut, mut head) = (None, Vec::new());
     loop {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -231,30 +242,234 @@ fn list_7z(path: &Path, cap: usize, deadline: Instant, cancel: &AtomicBool) -> R
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(line) => {
-                if !parser.started && all_lines.len() < 20 {
-                    all_lines.push(line.clone());
+                if head.len() < 20 {
+                    head.push(line.clone());
                 }
-                parser.feed(&line);
-                if parser.entries.len() > cap {
+                if feed(Some(&line)) > cap {
                     cut = Some(Cut::Entries);
-                    parser.entries.truncate(cap);
                     break;
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                parser.flush();
+                if feed(None) > cap {
+                    cut = Some(Cut::Entries);
+                }
                 break;
             }
         }
     }
     let _ = child.kill();
     let _ = child.wait();
+    let stderr = err.and_then(|t| t.join().ok()).unwrap_or_default();
+    Ok((cut, head, stderr))
+}
+
+fn list_7z(path: &Path, cap: usize, deadline: Instant, cancel: &AtomicBool) -> Result<Listing, Failure> {
+    if !(ops::have("7z") || ops::have("7za")) {
+        return Err(Failure::NoTool("7z"));
+    }
+    let mut cmd = Command::new(ops::seven_zip());
+    cmd.args(["l", "-slt", "--"]).arg(path);
+    let mut parser = SevenZip::default();
+    let (cut, head, stderr) = stream_lines(cmd, cap, deadline, cancel, |line| {
+        match line {
+            Some(line) => parser.feed(line),
+            None => parser.flush(),
+        }
+        parser.entries.len()
+    })?;
+    if parser.entries.len() > cap {
+        parser.entries.truncate(cap);
+    }
     if parser.entries.is_empty() && cut.is_none() {
-        let reason = all_lines.iter().rev().find(|l| l.contains("ERROR") || l.contains("Can not")).cloned().unwrap_or_else(|| "nothing to list".to_owned());
-        return Err(Failure::Other(sanitize(&reason)));
+        let reason = stderr
+            .lines()
+            .chain(head.iter().map(String::as_str))
+            .rev()
+            .find(|l| l.contains("ERROR") || l.contains("Can not"))
+            .unwrap_or("nothing to list");
+        return Err(Failure::Other(sanitize(reason)));
     }
     Ok(Listing { entries: parser.entries, cut, ..Listing::default() })
+}
+
+/// Builds entries from the text of `unrar vt -p-`.
+#[derive(Default)]
+struct Unrar {
+    name: Option<String>,
+    is_dir: bool,
+    size: u64,
+    encrypted: bool,
+    entries: Vec<ArchiveEntry>,
+}
+
+impl Unrar {
+    fn feed(&mut self, line: &str) {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            self.flush();
+            return;
+        }
+        if let Some((key, value)) = trimmed.split_once(": ") {
+            match key {
+                "Name" => {
+                    if self.name.is_some() {
+                        self.flush();
+                    }
+                    self.name = Some(value.to_owned());
+                }
+                "Type" => self.is_dir = value.trim().eq_ignore_ascii_case("directory"),
+                "Size" => self.size = value.trim().parse().unwrap_or(0),
+                "Flags" => self.encrypted = value.to_ascii_lowercase().contains("encrypted"),
+                _ => {}
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        let Some(name) = self.name.take() else { return };
+        self.entries.push(ArchiveEntry {
+            path: sanitize(&name.replace('\\', "/")),
+            is_dir: self.is_dir,
+            size: if self.is_dir { 0 } else { self.size },
+            encrypted: self.encrypted,
+        });
+        self.is_dir = false;
+        self.size = 0;
+        self.encrypted = false;
+    }
+}
+
+/// Parse one line of `LC_ALL=C.UTF-8 bsdtar -tvf` output:
+/// `-rw-r--r--  0 0      0           5 Dec  1 23:13 a.txt`
+fn parse_bsdtar_line(line: &str) -> Option<ArchiveEntry> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut next_tok = || -> Option<&str> {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        (i > start).then(|| &line[start..i])
+    };
+    let mode = next_tok()?;
+    let first = mode.as_bytes().first().copied()?;
+    if !matches!(first, b'-' | b'd' | b'l' | b'b' | b'c' | b'p' | b's' | b'h') || mode.len() < 10 {
+        return None;
+    }
+    let _links = next_tok()?;
+    let _user = next_tok()?;
+    let _group = next_tok()?;
+    let size_tok = next_tok()?;
+    let size = if matches!(first, b'b' | b'c') && size_tok.ends_with(',') {
+        let _minor = next_tok()?;
+        0
+    } else {
+        size_tok.parse::<u64>().unwrap_or(0)
+    };
+    let _month = next_tok()?;
+    let _day = next_tok()?;
+    let _time_or_year = next_tok()?;
+    // Exactly one space separates the timestamp column from the entry path
+    if bytes.get(i) != Some(&b' ') {
+        return None;
+    }
+    let raw_path = &line[i + 1..];
+    let path = match first {
+        b'l' => raw_path.split_once(" -> ").map_or(raw_path, |(p, _)| p),
+        b'h' => raw_path.split_once(" link to ").map_or(raw_path, |(p, _)| p),
+        _ => raw_path,
+    };
+    if path.is_empty() {
+        return None;
+    }
+    let is_dir = first == b'd' || path.ends_with('/');
+    Some(ArchiveEntry {
+        path: sanitize(&path.replace('\\', "/")),
+        is_dir,
+        size: if is_dir { 0 } else { size },
+        encrypted: false,
+    })
+}
+
+fn list_unrar(path: &Path, cap: usize, deadline: Instant, cancel: &AtomicBool) -> Result<Listing, Failure> {
+    let mut cmd = Command::new("unrar");
+    cmd.args(["vt", "-p-", "--"]).arg(path).env("LC_ALL", "C.UTF-8").env_remove("LANGUAGE");
+    let mut parser = Unrar::default();
+    let (cut, head, stderr) = stream_lines(cmd, cap, deadline, cancel, |line| {
+        match line {
+            Some(line) => parser.feed(line),
+            None => parser.flush(),
+        }
+        parser.entries.len()
+    })?;
+    if parser.entries.len() > cap {
+        parser.entries.truncate(cap);
+    }
+    if parser.entries.is_empty() && cut.is_none() {
+        let reason = stderr
+            .lines()
+            .chain(head.iter().map(String::as_str))
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("nothing to list");
+        return Err(Failure::Other(sanitize(reason)));
+    }
+    Ok(Listing { entries: parser.entries, cut, ..Listing::default() })
+}
+
+fn list_bsdtar(path: &Path, cap: usize, deadline: Instant, cancel: &AtomicBool) -> Result<Listing, Failure> {
+    let mut cmd = Command::new("bsdtar");
+    cmd.arg("-tvf").arg(path).env("LC_ALL", "C.UTF-8").env_remove("LANGUAGE");
+    let mut entries = Vec::new();
+    let (cut, head, stderr) = stream_lines(cmd, cap, deadline, cancel, |line| {
+        if let Some(entry) = line.and_then(parse_bsdtar_line) {
+            entries.push(entry);
+        }
+        entries.len()
+    })?;
+    if entries.len() > cap {
+        entries.truncate(cap);
+    }
+    if entries.is_empty() && cut.is_none() {
+        let reason = stderr
+            .lines()
+            .chain(head.iter().map(String::as_str))
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("nothing to list");
+        return Err(Failure::Other(sanitize(reason)));
+    }
+    Ok(Listing { entries, cut, ..Listing::default() })
+}
+
+fn list_rar(path: &Path, cap: usize, deadline: Instant, cancel: &AtomicBool) -> Result<Listing, Failure> {
+    let mut last_err = None;
+    if ops::have("unrar") {
+        match list_unrar(path, cap, deadline, cancel) {
+            Ok(listing) => return Ok(listing),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if ops::have("bsdtar") {
+        match list_bsdtar(path, cap, deadline, cancel) {
+            Ok(listing) => return Ok(listing),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if ops::seven_zip_supports_rar() {
+        match list_7z(path, cap, deadline, cancel) {
+            Ok(listing) => return Ok(listing),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or(Failure::NoTool("unrar / libarchive")))
 }
 
 /// The entries as a tree for display: nodes in display order (folders first, by name), each with
@@ -425,6 +640,60 @@ mod tests {
         assert_eq!(e.len(), 3);
         assert!(e[0].is_dir && !e[1].is_dir && e[1].encrypted && e[1].size == 42);
         assert_eq!((e[2].path.as_str(), e[2].size, e[2].encrypted), ("top.txt", 7, false));
+    }
+
+    #[test]
+    fn parses_bsdtar_and_unrar_output() {
+        let lines = "\
+-rw-r--r--  0 0      0           5 Jan 15  2020 my dir/file with spaces.txt
+-rw-r--r--  0 0      0           2 Dec  1 23:13  leading.txt
+drwxr-xr-x  0 0      0           0 Dec  1 23:13 my dir
+lrwxrwxrwx  0 0      0           0 Dec  1 23:13 link -> target
+";
+        let entries: Vec<_> = lines.lines().filter_map(parse_bsdtar_line).collect();
+        assert_eq!(entries.len(), 4);
+        assert_eq!((entries[0].path.as_str(), entries[0].size, entries[0].is_dir), ("my dir/file with spaces.txt", 5, false));
+        assert_eq!((entries[1].path.as_str(), entries[1].size), (" leading.txt", 2));
+        assert_eq!((entries[2].path.as_str(), entries[2].is_dir), ("my dir", true));
+        assert_eq!((entries[3].path.as_str(), entries[3].is_dir), ("link", false));
+
+        let unrar_text = "\
+Archive: sample.rar
+Details: RAR 5
+
+        Name: dir/secret.bin
+        Type: File
+        Size: 42
+       Flags: encrypted 
+
+        Name: dir
+        Type: Directory
+";
+        let mut parser = Unrar::default();
+        unrar_text.lines().for_each(|l| parser.feed(l));
+        parser.flush();
+        assert_eq!(parser.entries.len(), 2);
+        assert_eq!((parser.entries[0].path.as_str(), parser.entries[0].size, parser.entries[0].encrypted, parser.entries[0].is_dir), ("dir/secret.bin", 42, true, false));
+        assert_eq!((parser.entries[1].path.as_str(), parser.entries[1].is_dir), ("dir", true));
+    }
+
+    #[test]
+    fn lists_rar_archive() {
+        if !(ops::have("unrar") || ops::have("bsdtar") || ops::seven_zip_supports_rar()) {
+            println!("skip rar list: no RAR-capable tool on PATH");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ski-archive-list-rar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("sample.rar");
+        std::fs::write(&out, crate::fs::ops::tests::SAMPLE_RAR).unwrap();
+        let listing = list(&out, &AtomicBool::new(false)).unwrap();
+        assert!(names(&listing).contains(&"a.txt") && names(&listing).contains(&"d/e/b.txt"), "{:?}", names(&listing));
+        assert_eq!(listing.unpacked, 12);
+        assert_eq!(listing.packed, crate::fs::ops::tests::SAMPLE_RAR.len() as u64);
+        assert!(listing.cut.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

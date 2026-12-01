@@ -402,6 +402,7 @@
   "Could not unmount “{}”: {}": "Kunne ikke afmontere “{}”: {}",
   "Nothing to compress": "Intet at komprimere",
   "No tool installed to unpack this kind of archive (install 7z)": "Der er intet værktøj installeret til at udpakke denne type arkiv (installer 7z)",
+  "No tool installed to unpack RAR archives (install unrar, libarchive or unar)": "Der er intet værktøj installeret til at udpakke RAR-arkiver (installer unrar, libarchive eller unar)",
   "Unknown": "Ukendt",
   "Type": "Type",
   "Location": "Placering",

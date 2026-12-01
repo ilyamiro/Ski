@@ -402,6 +402,7 @@
   "Could not unmount “{}”: {}": "Không thể gỡ gắn kết “{}”: {}",
   "Nothing to compress": "Không có gì để nén",
   "No tool installed to unpack this kind of archive (install 7z)": "Chưa cài công cụ nào để giải nén loại tệp này (hãy cài 7z)",
+  "No tool installed to unpack RAR archives (install unrar, libarchive or unar)": "Chưa cài công cụ nào để giải nén tệp RAR (hãy cài unrar, libarchive hoặc unar)",
   "Unknown": "Không rõ",
   "Type": "Loại",
   "Location": "Vị trí",

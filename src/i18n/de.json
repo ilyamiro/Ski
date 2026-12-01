@@ -402,6 +402,7 @@
   "Could not unmount “{}”: {}": "„{}“ konnte nicht ausgehängt werden: {}",
   "Nothing to compress": "Nichts zu komprimieren",
   "No tool installed to unpack this kind of archive (install 7z)": "Kein Programm zum Entpacken dieser Archivart installiert (7z installieren)",
+  "No tool installed to unpack RAR archives (install unrar, libarchive or unar)": "Kein Programm zum Entpacken von RAR-Archiven installiert (unrar, libarchive oder unar installieren)",
   "Unknown": "Unbekannt",
   "Type": "Typ",
   "Location": "Ort",
