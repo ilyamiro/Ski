@@ -94,6 +94,8 @@ pub struct Settings {
     pub show_thumbnails: bool,
     /// Previews and folder item counts also for files on servers, which reads them over the network.
     pub remote_previews: bool,
+    /// Initial state of the "Remember password" switch in server login dialogs.
+    pub remember_passwords: bool,
     pub show_extensions: bool,
     pub relative_dates: bool,
     pub decimal_units: bool,
@@ -615,6 +617,7 @@ impl Default for Settings {
             show_status_bar: true,
             show_thumbnails: true,
             remote_previews: false,
+            remember_passwords: true,
             show_extensions: true,
             relative_dates: true,
             decimal_units: false,
@@ -896,6 +899,9 @@ mod tests {
         assert_eq!(back.context_menus, settings.context_menus);
         let without: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(without.context_menus, ContextMenus::default());
+        assert!(without.remember_passwords);
+        let disabled: Settings = serde_json::from_str(r#"{ "remember_passwords": false }"#).unwrap();
+        assert!(!disabled.remember_passwords);
     }
 
     use super::*;

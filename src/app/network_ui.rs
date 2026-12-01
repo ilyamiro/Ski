@@ -259,7 +259,7 @@ impl SkiApp {
                 show_domain: address.scheme.has_domain(),
                 anonymous: anonymous.then(|| address.scheme.anonymous_label()),
                 retry,
-                remember: true,
+                remember: self.settings.remember_passwords,
                 reveal: false,
                 first_frame: true,
             },
@@ -811,5 +811,30 @@ mod tests {
         let deep = Address::parse("smb://nas/media/films/2024").unwrap();
         assert_eq!(local_in(&mount, &deep), mount.local.join("films/2024"));
         assert_eq!(local_in(&mount, &Address::parse("smb://nas/media").unwrap()), mount.local);
+    }
+
+    #[test]
+    fn login_dialog_follows_remember_passwords_setting() {
+        let dir = std::env::temp_dir().join(format!("ski_remember_pw_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        for remember_setting in [false, true] {
+            let settings = Settings { remember_passwords: remember_setting, ..Settings::default() };
+            let mut app = SkiApp::new(dir.clone(), SerpantinumTheme::default(), settings, &ctx);
+            let (tx, _rx) = mpsc::channel();
+            app.net.pending.push(Pending {
+                id: 1,
+                address: Address::parse("sftp://me@example.com/").unwrap(),
+                open: OpenIn::Here,
+                replies: tx,
+                asking: false,
+                from_dialog: false,
+                save: false,
+            });
+            app.show_prompt(1, Prompt::Login { user: Some("me".into()), domain: None, fixed_user: true, anonymous: false, retry: false });
+            assert!(matches!(app.dialog, Some(Dialog::Login { remember, .. }) if remember == remember_setting));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

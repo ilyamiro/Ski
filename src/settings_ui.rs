@@ -586,6 +586,15 @@ impl SkiApp {
                 self.persist_settings();
             }
         });
+
+        material::section_label(ui, tr("Servers"), &theme);
+        group_card(ui, &theme, |ui| {
+            let desc = Some(tr("Whether the login dialog offers to save the password in the keyring"));
+            if switch_row_with(ui, "remember_passwords", icons::KEY, tr("Remember passwords"), desc, &theme, self.settings.remember_passwords).clicked() {
+                self.settings.remember_passwords = !self.settings.remember_passwords;
+                self.persist_settings();
+            }
+        });
     }
 
     /// Theme cards five to a row; clicking one switches to that palette. A theme of the user's has
