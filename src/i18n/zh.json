@@ -766,7 +766,7 @@
   "Apple file sharing (AFP)": "Apple 文件共享 (AFP)",
   "Connect as guest": "以访客身份连接",
   "Connect anonymously": "匿名连接",
-  "GVfs runs without its FUSE part (gvfsd-fuse), so the server can't be opened as a folder": "GVfs 未运行其 FUSE 组件 (gvfsd-fuse)，因此无法将服务器作为文件夹打开",
+  "GVfs's FUSE part (gvfsd-fuse) isn't running. Install gvfs with FUSE support (gvfs-fuse / fuse3) and log in again, or install rclone.": "GVfs 的 FUSE 组件 (gvfsd-fuse) 未运行。请安装支持 FUSE 的 gvfs (gvfs-fuse / fuse3) 并重新登录，或安装 rclone。",
   "Install GVfs, sshfs or rclone to connect to servers": "请安装 GVfs、sshfs 或 rclone 以连接到服务器",
   "Install GVfs to connect to this kind of server": "请安装 GVfs 以连接到此类服务器",
   "Install GVfs or rclone to connect to servers": "请安装 GVfs 或 rclone 以连接到服务器",

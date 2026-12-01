@@ -766,7 +766,7 @@
   "Apple file sharing (AFP)": "Chia sẻ tệp Apple (AFP)",
   "Connect as guest": "Kết nối bằng tài khoản khách",
   "Connect anonymously": "Kết nối ẩn danh",
-  "GVfs runs without its FUSE part (gvfsd-fuse), so the server can't be opened as a folder": "GVfs đang chạy mà không có thành phần FUSE (gvfsd-fuse) nên không thể mở máy chủ như một thư mục",
+  "GVfs's FUSE part (gvfsd-fuse) isn't running. Install gvfs with FUSE support (gvfs-fuse / fuse3) and log in again, or install rclone.": "Thành phần FUSE của GVfs (gvfsd-fuse) không chạy. Hãy cài gvfs có hỗ trợ FUSE (gvfs-fuse / fuse3) rồi đăng nhập lại, hoặc cài rclone.",
   "Install GVfs, sshfs or rclone to connect to servers": "Hãy cài GVfs, sshfs hoặc rclone để kết nối đến máy chủ",
   "Install GVfs to connect to this kind of server": "Hãy cài GVfs để kết nối đến loại máy chủ này",
   "Install GVfs or rclone to connect to servers": "Hãy cài GVfs hoặc rclone để kết nối đến máy chủ",

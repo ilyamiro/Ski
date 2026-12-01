@@ -450,9 +450,8 @@ pub fn list_mounts() -> Vec<Mount> {
     found
 }
 
-/// Mount points with their source and filesystem type, from `/proc/self/mounts`.
-fn proc_mounts() -> Vec<(String, PathBuf, String)> {
-    let Ok(text) = std::fs::read_to_string("/proc/self/mounts") else { return Vec::new() };
+/// Parse `/proc/self/mounts`-formatted lines into `(source, mount point, fs type)`.
+fn parse_proc_mounts(text: &str) -> Vec<(String, PathBuf, String)> {
     text.lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
@@ -460,6 +459,17 @@ fn proc_mounts() -> Vec<(String, PathBuf, String)> {
             Some((unescape(source), PathBuf::from(unescape(point)), kind.to_owned()))
         })
         .collect()
+}
+
+/// Mount points with their source and filesystem type, from `/proc/self/mounts`.
+fn proc_mounts() -> Vec<(String, PathBuf, String)> {
+    let Ok(text) = std::fs::read_to_string("/proc/self/mounts") else { return Vec::new() };
+    parse_proc_mounts(&text)
+}
+
+/// Whether `root` is mounted by `gvfsd-fuse` in `/proc/self/mounts` entries.
+fn has_gvfs_fuse_mount(mounts: &[(String, PathBuf, String)], root: &Path) -> bool {
+    mounts.iter().any(|(_, point, kind)| point == root && kind == "fuse.gvfsd-fuse")
 }
 
 /// `/proc/self/mounts` writes spaces and the like as octal escapes (`\040`).
@@ -668,10 +678,11 @@ struct Login {
     password: String,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Failure {
     Cancelled,
     Message(String),
-    /// GVfs cannot reach this kind of server (its backend is missing); a helper may.
+    /// GVfs cannot reach this kind of server (its backend or FUSE bridge is missing); a helper may.
     Unsupported(String),
 }
 
@@ -921,10 +932,22 @@ impl Session {
         Ok(if inside.is_empty() { point } else { point.join(inside) })
     }
 
+    /// Initial account for a helper mount: reuse what the person already entered for GVfs,
+    /// otherwise a password typed into the address.
+    fn take_initial_login(&mut self, root: &Address) -> Option<Login> {
+        self.used.take().or_else(|| {
+            self.preset.take().map(|password| Login {
+                user: root.user.clone().unwrap_or_default(),
+                domain: if root.scheme.has_domain() { root.domain.clone().unwrap_or_default() } else { String::new() },
+                password,
+            })
+        })
+    }
+
     /// Mount with sshfs: the keys of the ssh agent first, then a password. The user name that worked comes back.
     fn sshfs(&mut self, root: &Address, point: &Path) -> Result<Option<String>, Failure> {
         self.check_host_key(root)?;
-        let mut login: Option<Login> = self.preset.take().map(|password| Login { user: root.user.clone().unwrap_or_default(), domain: String::new(), password });
+        let mut login = self.take_initial_login(root);
         loop {
             let user = login.as_ref().map(|l| l.user.clone()).filter(|u| !u.is_empty()).or_else(|| root.user.clone());
             let target = match &user {
@@ -964,7 +987,7 @@ impl Session {
             self.check_host_key(root)?;
         }
         let backend = rclone_backend(root.scheme).ok_or_else(|| Failure::Message(missing_tools(root.scheme)))?;
-        let mut login: Option<Login> = self.preset.take().map(|password| Login { user: root.user.clone().unwrap_or_default(), domain: root.domain.clone().unwrap_or_default(), password });
+        let mut login = self.take_initial_login(root);
         let mut anonymous = false;
         loop {
             let user = login.as_ref().map(|l| l.user.clone()).filter(|u| !u.is_empty()).or_else(|| root.user.clone());
@@ -1106,17 +1129,102 @@ fn clean_gio_error(text: &str) -> String {
     line.trim().to_owned()
 }
 
-/// Where GVfs shows `address` on this computer, asked of `gio info`.
-fn gvfs_local_path(address: &Address) -> Result<PathBuf, Failure> {
-    let output = Command::new("gio").args(["info", "-a", "standard::type"]).arg(address.uri()).env("LC_ALL", "C.UTF-8").env_remove("LANGUAGE").output().map_err(|e| Failure::Message(e.to_string()))?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    if let Some(path) = text.lines().find_map(|l| l.strip_prefix("local path: ")) {
+/// Find `gvfsd-fuse` in standard libexec directories, `GIO_EXTRA_MODULES` package prefixes
+/// (where NixOS keeps `<gvfs>/lib/gio/modules` beside `<gvfs>/libexec/gvfsd-fuse`), or `PATH`.
+fn find_gvfsd_fuse_in(roots: &[PathBuf], extra_modules: &[PathBuf], path_dirs: &[PathBuf]) -> Option<PathBuf> {
+    const RELATIVE: [&str; 6] = [
+        "gvfsd-fuse",
+        "gvfs/gvfsd-fuse",
+        "libexec/gvfsd-fuse",
+        "lib/gvfsd-fuse",
+        "libexec/gvfs/gvfsd-fuse",
+        "lib/gvfs/gvfsd-fuse",
+    ];
+    let module_roots = extra_modules.iter().filter_map(|dir| {
+        // `<prefix>/lib/gio/modules` -> `<prefix>`
+        dir.ancestors().nth(3).map(Path::to_path_buf)
+    });
+    for root in roots.iter().cloned().chain(module_roots) {
+        for rel in RELATIVE {
+            let candidate = root.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    path_dirs.iter().map(|dir| dir.join("gvfsd-fuse")).find(|p| p.is_file())
+}
+
+fn find_gvfsd_fuse() -> Option<PathBuf> {
+    let roots = [PathBuf::from("/usr/lib"), PathBuf::from("/usr/libexec"), PathBuf::from("/run/current-system/sw/libexec")];
+    let extra_modules: Vec<PathBuf> = std::env::var_os("GIO_EXTRA_MODULES").map(|v| std::env::split_paths(&v).collect()).unwrap_or_default();
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|v| std::env::split_paths(&v).collect()).unwrap_or_default();
+    find_gvfsd_fuse_in(&roots, &extra_modules, &path_dirs)
+}
+
+/// Start `gvfsd-fuse` on `root` (it daemonizes by default) and wait briefly for the mount to appear.
+fn start_gvfs_fuse(root: &Path) -> bool {
+    if has_gvfs_fuse_mount(&proc_mounts(), root) {
+        return true;
+    }
+    let Some(bin) = find_gvfsd_fuse() else { return false };
+    let _ = std::fs::create_dir_all(root);
+    let Ok(mut child) = Command::new(&bin).arg(root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if has_gvfs_fuse_mount(&proc_mounts(), root) {
+            let _ = child.try_wait();
+            return true;
+        }
+        if let Ok(Some(status)) = child.try_wait()
+            && !status.success()
+        {
+            return has_gvfs_fuse_mount(&proc_mounts(), root);
+        }
+        if std::time::Instant::now() >= deadline {
+            return has_gvfs_fuse_mount(&proc_mounts(), root);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn parse_gvfs_info(status_ok: bool, stdout: &str, stderr: &str) -> Result<PathBuf, Failure> {
+    if let Some(path) = stdout.lines().find_map(|l| l.strip_prefix("local path: ")) {
         return Ok(PathBuf::from(path.trim()));
     }
-    if !output.status.success() {
-        return Err(Failure::Message(clean_gio_error(&String::from_utf8_lossy(&output.stderr))));
+    if !status_ok {
+        return Err(Failure::Message(clean_gio_error(stderr)));
     }
-    Err(Failure::Message(tr("GVfs runs without its FUSE part (gvfsd-fuse), so the server can't be opened as a folder").to_owned()))
+    // No local path means gvfsd-fuse is not serving this mount; let Session::run try sshfs/rclone
+    Err(Failure::Unsupported(
+        tr("GVfs's FUSE part (gvfsd-fuse) isn't running. Install gvfs with FUSE support (gvfs-fuse / fuse3) and log in again, or install rclone.").to_owned(),
+    ))
+}
+
+fn query_gvfs_local_path(address: &Address) -> Result<PathBuf, Failure> {
+    let output = Command::new("gio").args(["info", "-a", "standard::type"]).arg(address.uri()).env("LC_ALL", "C.UTF-8").env_remove("LANGUAGE").output().map_err(|e| Failure::Message(e.to_string()))?;
+    parse_gvfs_info(output.status.success(), &String::from_utf8_lossy(&output.stdout), &String::from_utf8_lossy(&output.stderr))
+}
+
+/// Where GVfs shows `address` on this computer, asked of `gio info`. If `gvfsd-fuse` is not
+/// running yet, try starting it once before falling back to a helper.
+fn gvfs_local_path(address: &Address) -> Result<PathBuf, Failure> {
+    match query_gvfs_local_path(address) {
+        Err(Failure::Unsupported(msg)) => {
+            if !has_gvfs_fuse_mount(&proc_mounts(), gvfs_root())
+                && start_gvfs_fuse(gvfs_root())
+                && let Ok(path) = query_gvfs_local_path(address)
+            {
+                return Ok(path);
+            }
+            // Unmount the unreachable GVfs mount so it does not linger or confuse later retries
+            let _ = Command::new("gio").args(["mount", "-u"]).arg(address.uri()).env("LC_ALL", "C.UTF-8").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            Err(Failure::Unsupported(msg))
+        }
+        other => other,
+    }
 }
 
 /// The backend of rclone that reaches this kind of server.
@@ -1522,5 +1630,67 @@ mod tests {
         assert_eq!(servers.recent.len(), RECENT_KEPT);
         assert_eq!(servers.recent[0].host, "h5");
         assert_eq!(servers.recent.iter().filter(|a| a.host == "h5").count(), 1);
+    }
+
+    #[test]
+    fn detects_gvfs_fuse_mount_from_proc_mounts() {
+        let text = "\
+tmpfs /run/user/1000 tmpfs rw,nosuid,nodev 0 0
+gvfsd-fuse /run/user/1000/gvfs fuse.gvfsd-fuse rw,nosuid,nodev,user_id=1000 0 0
+portal /run/user/1000/doc fuse.portal rw 0 0
+";
+        let mounts = parse_proc_mounts(text);
+        assert!(has_gvfs_fuse_mount(&mounts, Path::new("/run/user/1000/gvfs")));
+        assert!(!has_gvfs_fuse_mount(&mounts, Path::new("/run/user/1000/doc")));
+        assert!(!has_gvfs_fuse_mount(&mounts, Path::new("/run/user/1001/gvfs")));
+    }
+
+    #[test]
+    fn finds_gvfsd_fuse_across_distro_and_nixos_layouts() {
+        let root = std::env::temp_dir().join(format!("ski_gvfs_fuse_find_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Arch / Fedora: <root>/gvfsd-fuse
+        let lib = root.join("usr/lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let arch_bin = lib.join("gvfsd-fuse");
+        std::fs::write(&arch_bin, "").unwrap();
+        assert_eq!(find_gvfsd_fuse_in(std::slice::from_ref(&lib), &[], &[]), Some(arch_bin.clone()));
+        std::fs::remove_file(&arch_bin).unwrap();
+
+        // Debian / Ubuntu: <root>/gvfs/gvfsd-fuse
+        let deb_bin = lib.join("gvfs/gvfsd-fuse");
+        std::fs::create_dir_all(deb_bin.parent().unwrap()).unwrap();
+        std::fs::write(&deb_bin, "").unwrap();
+        assert_eq!(find_gvfsd_fuse_in(std::slice::from_ref(&lib), &[], &[]), Some(deb_bin.clone()));
+        std::fs::remove_file(&deb_bin).unwrap();
+
+        // NixOS: GIO_EXTRA_MODULES points to <pkg>/lib/gio/modules, binary is <pkg>/libexec/gvfsd-fuse
+        let nix_pkg = root.join("nix/store/abc-gvfs-1.60");
+        let nix_mod = nix_pkg.join("lib/gio/modules");
+        let nix_bin = nix_pkg.join("libexec/gvfsd-fuse");
+        std::fs::create_dir_all(&nix_mod).unwrap();
+        std::fs::create_dir_all(nix_bin.parent().unwrap()).unwrap();
+        std::fs::write(&nix_bin, "").unwrap();
+        assert_eq!(find_gvfsd_fuse_in(&[lib], &[nix_mod], &[]), Some(nix_bin));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_gvfs_local_path_falls_back_as_unsupported_and_reuses_login() {
+        let ok_out = "uri: smb://nas/share\nlocal path: /run/user/1000/gvfs/smb-share:server=nas,share=share\n";
+        assert_eq!(parse_gvfs_info(true, ok_out, ""), Ok(PathBuf::from("/run/user/1000/gvfs/smb-share:server=nas,share=share")));
+
+        let no_fuse = "uri: smb://nas/share\ntype: directory\n";
+        assert!(matches!(parse_gvfs_info(true, no_fuse, ""), Err(Failure::Unsupported(m)) if m.contains("gvfsd-fuse") && m.contains("rclone")));
+        assert!(matches!(parse_gvfs_info(false, "", "gio: smb://nas/share: Not mounted"), Err(Failure::Message(_))));
+
+        // Reuses the account typed for GVfs when falling back to rclone/sshfs
+        let (_tx, rx) = mpsc::channel();
+        let entered = Login { user: "bob".into(), domain: "WORK".into(), password: "secret".into() };
+        let mut session = Session { report: Box::new(|_| {}), replies: rx, preset: None, tried_saved: true, refused: 0, used: Some(entered.clone()), remember: true };
+        assert_eq!(session.take_initial_login(&addr("smb://nas/share").root()), Some(entered));
+        assert!(session.used.is_none());
     }
 }
