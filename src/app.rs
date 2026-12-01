@@ -1567,22 +1567,24 @@ impl SkiApp {
         if self.menu_entries(&target).iter().all(Vec::is_empty) {
             return;
         }
-        let label_rx = match &target {
-            MenuTarget::Item(item) if !item.is_dir => {
-                let (tx, rx) = mpsc::channel();
-                let path = item.path.clone();
-                let chosen = self.open_overrides.get(&path).cloned();
-                let ctx = ctx.clone();
-                std::thread::spawn(move || {
-                    let id = chosen.or_else(|| apps::default_for(&apps::mime_of(&path)));
-                    let label = id.and_then(|id| apps::installed().iter().find(|a| a.id == id).map(|a| trf("Open with {}", &[&a.name])));
-                    let _ = tx.send(label);
-                    ctx.request_repaint();
-                });
-                Some(rx)
-            }
+        // A pin may be a folder; that is found out off the UI thread, where the label is
+        let open_with = match &target {
+            MenuTarget::Item(item) if !item.is_dir => Some(item.path.clone()),
+            MenuTarget::Pin(path) => Some(path.clone()),
             _ => None,
         };
+        let label_rx = open_with.map(|path| {
+            let (tx, rx) = mpsc::channel();
+            let chosen = self.open_overrides.get(&path).cloned();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let label = path.is_file().then(|| chosen.or_else(|| apps::default_for(&apps::mime_of(&path)))).flatten()
+                    .and_then(|id| apps::installed().iter().find(|a| a.id == id).map(|a| trf("Open with {}", &[&a.name])));
+                let _ = tx.send(label);
+                ctx.request_repaint();
+            });
+            rx
+        });
         material::reset_anim(ctx, egui::Id::unique("context_menu_anim"), 0.0);
         self.menu = Some(ContextMenu { pos, target, open_label: None, label_rx });
     }
@@ -4826,17 +4828,25 @@ impl SkiApp {
         for group in &mut groups {
             self.retain_allowed(group);
         }
+        let item_kind = |is_dir: bool| if is_dir { MenuKind::Folder } else { MenuKind::File };
+        // The trash's own menus are not customized; the sidebar's are, wherever the tab is
         let kind = match target {
-            MenuTarget::Item(item) if item.is_dir => Some(MenuKind::Folder),
-            MenuTarget::Item(_) => Some(MenuKind::File),
-            MenuTarget::Folder => Some(MenuKind::Background),
+            MenuTarget::Item(item) if !self.in_trash() => Some(item_kind(item.is_dir)),
+            MenuTarget::Folder if !self.in_trash() => Some(MenuKind::Background),
+            // What is gone from disk gets only its fallback entries
+            MenuTarget::Place(path, _) | MenuTarget::Pin(path) => FileItem::from_path(path).map(|i| item_kind(i.is_dir)),
             _ => None,
         };
-        if let Some(kind) = kind
-            && !self.in_trash()
-        {
-            customize_menu(&mut groups, self.settings.context_menus.get(kind), kind);
+        let Some(kind) = kind else { return groups };
+        // A built-in place's sidebar entries close its menu, outside the file or folder layout
+        let sidebar = matches!(target, MenuTarget::Place(_, Some(_))).then(|| groups.pop()).flatten();
+        let mut config = std::borrow::Cow::Borrowed(self.settings.context_menus.get(kind));
+        if matches!(target, MenuTarget::Pin(_)) {
+            // A pin's menu is the only way to unpin it, so hiding Pin cannot take that away
+            config.to_mut().hidden.retain(|k| *k != MenuKey::Pin);
         }
+        customize_menu(&mut groups, &config, kind);
+        groups.extend(sidebar.filter(|g| !g.is_empty()));
         groups
     }
 
@@ -6826,6 +6836,103 @@ mod tests {
         let config = MenuConfig { hidden: vec![K::OpenInNewWindow], ..Default::default() };
         customize_menu(&mut groups, &config, MenuKind::Folder);
         assert_eq!(labels(&groups), vec![vec!["Open in new tab"]]);
+    }
+
+    /// Every key of a menu's default layout, to hide all of it.
+    fn every_key(kind: MenuKind) -> Vec<MenuKey> {
+        use crate::settings::MenuNode;
+        crate::settings::default_menu_layout(kind)
+            .into_iter()
+            .flatten()
+            .flat_map(|node| match node {
+                MenuNode::Entry(key) => vec![key],
+                MenuNode::Submenu(_, keys) => keys,
+            })
+            .collect()
+    }
+
+    /// An app in a scratch folder holding a Downloads place, a pinned folder and a pinned file.
+    fn sidebar_menu_app(name: &str, settings: Settings) -> (SkiApp, PathBuf) {
+        let work = std::env::temp_dir().join(format!("ski_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(work.join("Downloads")).unwrap();
+        std::fs::create_dir_all(work.join("pinned")).unwrap();
+        std::fs::write(work.join("pinned.txt"), "note").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = SkiApp::new(work.clone(), SerpantinumTheme::default(), settings, &ctx);
+        app.pins = vec![work.join("pinned"), work.join("pinned.txt")];
+        (app, work)
+    }
+
+    /// A sidebar place follows the folder menu's settings, and its sidebar entries stay last
+    /// whatever the layout, even with every folder entry hidden.
+    #[test]
+    fn a_place_menu_follows_the_folder_settings() {
+        use crate::settings::{MenuConfig, MenuKey as K, MenuNode, SubmenuId};
+        let mut layout = crate::settings::default_menu_layout(MenuKind::Folder);
+        for group in &mut layout {
+            group.retain(|n| !matches!(n, MenuNode::Entry(K::Bookmark)));
+            for node in group.iter_mut() {
+                if let MenuNode::Submenu(SubmenuId::MoreActions, keys) = node {
+                    keys.push(K::Bookmark);
+                }
+            }
+        }
+        let mut settings = Settings::default();
+        settings.context_menus.folder = MenuConfig { hidden: vec![K::Copy, K::Properties], layout, ..Default::default() };
+        let (mut app, work) = sidebar_menu_app("place_menu", settings);
+        let place = MenuTarget::Place(work.join("Downloads"), Some(SidebarPlace::Downloads));
+
+        let groups = labels(&app.menu_entries(&place));
+        let all = groups.concat();
+        assert!(!all.iter().any(|l| l == "Copy" || l == "Properties"), "{groups:?}");
+        assert!(all.iter().any(|l| l.starts_with("More actions[") && l.contains("Add to bookmarks")), "{groups:?}");
+        assert!(groups.last().unwrap().iter().any(|l| l == "Hide from sidebar"), "{groups:?}");
+        assert!(groups.last().unwrap().iter().any(|l| l == "Sidebar settings…"), "{groups:?}");
+
+        app.settings.context_menus.folder = MenuConfig { hidden: every_key(MenuKind::Folder), ..Default::default() };
+        let groups: Vec<_> = labels(&app.menu_entries(&place)).into_iter().filter(|g| !g.is_empty()).collect();
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        assert!(groups[0].iter().any(|l| l == "Hide from sidebar"), "{groups:?}");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// A pin follows the file or folder menu's settings, but hiding Pin keeps its Unpin: there is
+    /// no other way to take it off the sidebar.
+    #[test]
+    fn a_pin_menu_follows_the_settings_but_keeps_unpin() {
+        use crate::settings::{MenuConfig, MenuKey as K};
+        let mut settings = Settings::default();
+        settings.context_menus.file = MenuConfig { hidden: vec![K::Copy, K::Cut, K::Pin], ..Default::default() };
+        settings.context_menus.folder = MenuConfig { hidden: every_key(MenuKind::Folder), ..Default::default() };
+        let (app, work) = sidebar_menu_app("pin_menu", settings);
+
+        let file = labels(&app.menu_entries(&MenuTarget::Pin(work.join("pinned.txt")))).concat();
+        assert!(!file.iter().any(|l| l == "Copy" || l == "Cut"), "{file:?}");
+        assert!(file.iter().any(|l| l == "Show in folder"), "{file:?}");
+        assert!(file.iter().any(|l| l == "Unpin from sidebar"), "{file:?}");
+
+        let folder = labels(&app.menu_entries(&MenuTarget::Pin(work.join("pinned")))).concat();
+        assert_eq!(folder, vec!["Unpin from sidebar"]);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// The trash's own menus are left alone, but the sidebar's are customized while a tab is in it.
+    #[test]
+    fn sidebar_menus_are_customized_from_the_trash() {
+        use crate::settings::{MenuConfig, MenuKey as K};
+        let Some(trash_dir) = trash::files_dir() else { return };
+        let mut settings = Settings::default();
+        settings.context_menus.folder = MenuConfig { hidden: vec![K::Copy], ..Default::default() };
+        let (mut app, work) = sidebar_menu_app("trash_menu", settings);
+        app.current_path = trash_dir;
+        assert!(app.in_trash());
+        let pin = labels(&app.menu_entries(&MenuTarget::Pin(work.join("pinned")))).concat();
+        assert!(!pin.iter().any(|l| l == "Copy"), "{pin:?}");
+        let place = labels(&app.menu_entries(&MenuTarget::Place(work.join("Downloads"), Some(SidebarPlace::Downloads))));
+        assert!(!place.concat().iter().any(|l| l == "Copy"), "{place:?}");
+        assert!(place.last().unwrap().iter().any(|l| l == "Hide from sidebar"), "{place:?}");
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     /// "Always" measures the folders of the listing, the selection's status line adds them up, and
