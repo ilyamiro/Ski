@@ -1618,15 +1618,44 @@ impl SkiApp {
         }
     }
 
-    /// Takes up a theme file or `settings.json` rewritten from outside. The Settings window does
-    /// this in its own frames too, as the main window gets none while on another workspace.
+    /// Takes up a theme file, `settings.json`, or `pins.json` rewritten from outside (or by another
+    /// Ski window). The Settings window does this in its own frames too, as the main window gets
+    /// none while on another workspace.
     pub(super) fn poll_config_files(&mut self, ctx: &egui::Context) {
         if self.theme_watch.as_mut().is_some_and(|w| w.changed(ctx)) {
             self.reload_external_theme();
         }
-        if self.settings_watch.as_ref().is_some_and(|w| w.changed()) {
+        let (settings_changed, pins_changed) = match &self.settings_watch {
+            Some(watch) => (watch.settings_changed(), watch.pins_changed()),
+            None => (false, false),
+        };
+        if settings_changed {
             self.reload_settings_file();
         }
+        if pins_changed {
+            self.reload_pins_file();
+        }
+    }
+
+    /// Takes up `pins.json` written by another Ski window or external tool without clobbering
+    /// existing pins if the file is temporarily unparseable.
+    fn reload_pins_file(&mut self) {
+        self.apply_reloaded_pins_result(Place::read_pins());
+    }
+
+    fn apply_reloaded_pins_result(&mut self, read: Option<Result<Vec<PathBuf>, String>>) {
+        let new = match read {
+            Some(Ok(pins)) => pins,
+            Some(Err(_)) => return,
+            None => Vec::new(),
+        };
+        if new == self.pins {
+            return;
+        }
+        self.pins = new;
+        self.pin_rects.clear();
+        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+        self.repaint_side_windows();
     }
 
     /// A generator rewrote the Serpantinum colors or a theme file of the user's.
@@ -3597,7 +3626,10 @@ impl SkiApp {
 
         self.drop_zones.extend(zones);
         self.apply_network_events(ui.ctx(), net_events);
-        if let Some((from, to)) = reorder {
+        if let Some((from, to)) = reorder
+            && from < self.pins.len()
+            && to < self.pins.len()
+        {
             let pin = self.pins.remove(from);
             self.pins.insert(to, pin);
             Place::save_pins(&self.pins);
@@ -7518,6 +7550,38 @@ mod tests {
         assert!(pump(&mut app, &|x| x.items.len() == 1 && x.items[0].size == 6));
         assert_eq!(app.items[0].name, "three.txt");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn reloading_pins_preserves_state_on_error_and_syncs_external_changes() {
+        let (mut app, work) = sidebar_menu_app("pins_reload", Settings::default());
+        let initial = app.pins.clone();
+        let sentinel_rect = vec![egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 24.0))];
+        app.pin_rects = sentinel_rect.clone();
+
+        // Invalid JSON / temporary read failure must keep current pins and rects untouched
+        app.apply_reloaded_pins_result(Some(Err("parse error".into())));
+        assert_eq!(app.pins, initial);
+        assert_eq!(app.pin_rects, sentinel_rect);
+
+        // Identical list avoids unnecessary churn
+        app.apply_reloaded_pins_result(Some(Ok(initial.clone())));
+        assert_eq!(app.pins, initial);
+        assert_eq!(app.pin_rects, sentinel_rect);
+
+        // New external list updates pins and invalidates stale drag hit-rects
+        let added = work.join("extra");
+        std::fs::create_dir_all(&added).unwrap();
+        let next = vec![initial[0].clone(), added];
+        app.apply_reloaded_pins_result(Some(Ok(next.clone())));
+        assert_eq!(app.pins, next);
+        assert!(app.pin_rects.is_empty());
+
+        // Removed pins file clears the list cleanly
+        app.apply_reloaded_pins_result(None);
+        assert!(app.pins.is_empty());
+
+        let _ = std::fs::remove_dir_all(&work);
     }
 
 }
