@@ -75,11 +75,21 @@ impl Place {
 
     /// Pinned folders and files, saved in `~/.config/ski/pins.json`.
     pub fn load_pins() -> Vec<PathBuf> {
-        load_paths("pins.json")
+        pins_file().map(|f| load_paths_from(&f)).unwrap_or_default()
+    }
+
+    /// Reads `pins.json` while distinguishing a missing file (`None`) from invalid JSON or I/O errors (`Some(Err)`).
+    pub(crate) fn read_pins() -> Option<Result<Vec<PathBuf>, String>> {
+        read_paths_from(&pins_file()?)
     }
 
     pub fn save_pins(pins: &[PathBuf]) {
-        save_paths("pins.json", pins);
+        if crate::fs::admin::is_admin() {
+            return;
+        }
+        if let Some(file) = pins_file() {
+            save_paths_to(&file, pins);
+        }
     }
 
     /// Bookmarked files and folders, saved in `$XDG_STATE_HOME/ski/bookmarks.json`.
@@ -149,31 +159,34 @@ fn bookmarks_file() -> Option<PathBuf> {
     dirs::state_dir().or_else(dirs::data_dir).map(|d| d.join("ski").join("bookmarks.json"))
 }
 
-fn load_paths(name: &str) -> Vec<PathBuf> {
-    config_file(name).map(|f| load_paths_from(&f)).unwrap_or_default()
+pub(crate) fn pins_file() -> Option<PathBuf> {
+    crate::fs::admin::config_override().or_else(dirs::config_dir).map(|d| d.join("ski").join("pins.json"))
+}
+
+fn read_paths_from(file: &std::path::Path) -> Option<Result<Vec<PathBuf>, String>> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => return Some(Err(err.to_string())),
+    };
+    let paths = match serde_json::from_str::<Vec<PathBuf>>(&text) {
+        Ok(paths) => paths,
+        Err(err) => return Some(Err(err.to_string())),
+    };
+    // Folders on a server stay while it is not connected; opening one connects
+    Some(Ok(paths.into_iter().filter(|p| p.exists() || super::network::address_of(p).is_some()).collect()))
 }
 
 fn load_paths_from(file: &std::path::Path) -> Vec<PathBuf> {
-    Some(file)
-        .and_then(|f| std::fs::read_to_string(f).ok())
-        .and_then(|s| serde_json::from_str::<Vec<PathBuf>>(&s).ok())
-        // Folders on a server stay while it is not connected; opening one connects
-        .map(|paths| paths.into_iter().filter(|p| p.exists() || super::network::address_of(p).is_some()).collect())
-        .unwrap_or_default()
-}
-
-fn save_paths(name: &str, paths: &[PathBuf]) {
-    if let Some(file) = config_file(name) {
-        save_paths_to(&file, paths);
+    match read_paths_from(file) {
+        Some(Ok(paths)) => paths,
+        _ => Vec::new(),
     }
 }
 
 fn save_paths_to(file: &std::path::Path, paths: &[PathBuf]) {
-    if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     if let Ok(json) = serde_json::to_string_pretty(paths) {
-        let _ = std::fs::write(file, json);
+        let _ = crate::fs::atomic::write(file, json);
     }
 }
 
@@ -244,4 +257,54 @@ pub fn move_folder_glyph(old: &std::path::Path, new: &std::path::Path) {
 
 fn config_file(name: &str) -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("ski").join(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("ski_places_{name}_{}_{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn read_paths_distinguishes_missing_invalid_and_existing_files() {
+        let dir = TempDir::new("read");
+        let file = dir.0.join("pins.json");
+        assert!(read_paths_from(&file).is_none());
+
+        std::fs::write(&file, "{ not json").unwrap();
+        assert!(matches!(read_paths_from(&file), Some(Err(_))));
+        assert!(load_paths_from(&file).is_empty());
+
+        let kept = dir.0.join("kept");
+        let missing = dir.0.join("missing");
+        std::fs::create_dir_all(&kept).unwrap();
+        save_paths_to(&file, &[kept.clone(), missing]);
+
+        let entries: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name()))
+            .collect();
+        assert!(entries.contains(&std::ffi::OsString::from("pins.json")));
+        assert!(!entries.iter().any(|n| n.to_string_lossy().contains(".tmp.")), "temp files left behind: {entries:?}");
+
+        assert_eq!(read_paths_from(&file).unwrap().unwrap(), vec![kept]);
+    }
 }
