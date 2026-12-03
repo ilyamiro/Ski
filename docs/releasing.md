@@ -25,7 +25,7 @@ A release has four parts: test, tag and publish, bring the nixpkgs package up to
 
 ## 2. Release
 
-1. Pick the version (semver; while below 1.0, a new feature bumps the minor, a fix the patch).
+1. Pick the version: the patch number goes up by one (`0.7.4` → `0.7.5`).
 2. Set it in both places, which must agree (the Nix source build reads it from `Cargo.toml`):
    - `Cargo.toml`: `version`
    - `Cargo.lock`: the `version` line of the `ski` entry. Edit it by hand or let `cargo build --release` update it; `git diff Cargo.lock` must show only that one line.
@@ -99,7 +99,9 @@ Serpantinum's AUR packages bundle a pinned Ski release binary, so each release b
   gh release download vX.Y.Z --repo ilyamiro/Ski -p SHA256SUMS -O - | grep x86_64-linux.tar.gz
   ```
 
-Find any other pinned version with `grep -rn "<old version>" --exclude-dir=.git .`. Commit with `chore(aur): bundle Ski X.Y.Z` (Serpantinum's own `AGENTS.md` asks for one-line conventional commits) and push `master`.
+Also set `"ski"` in `install/requirements.json` to the new version. It is the minimum Ski that Serpantinum's updater makes sure is installed, so without it existing installs keep the old Ski.
+
+Find any other pinned version with `grep -rn "<old version>" --exclude-dir=.git .`. Commit the PKGBUILDs with `chore(aur): bundle Ski X.Y.Z` and `requirements.json` with `chore(install): require Ski X.Y.Z` (Serpantinum's own `AGENTS.md` asks for one-line conventional commits) and push `master`.
 
 ## Things that go wrong
 
