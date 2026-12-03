@@ -39,6 +39,7 @@ pub const ARROW_FORWARD: &str = "\u{f0054}";
 pub const ARROW_UP: &str = "\u{f005d}";
 pub const SEARCH: &str = "\u{f0349}";
 pub const PALETTE: &str = "\u{f03d8}";
+pub const SHAPE: &str = "\u{f0831}";
 pub const SETTINGS: &str = "\u{f08bb}";
 pub const CLOSE: &str = "\u{f0156}";
 pub const CHECK: &str = "\u{f012c}";

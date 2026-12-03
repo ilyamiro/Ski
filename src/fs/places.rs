@@ -255,6 +255,84 @@ pub fn move_folder_glyph(old: &std::path::Path, new: &std::path::Path) {
     }
 }
 
+static FOLDER_COLORS: std::sync::RwLock<Option<HashMap<PathBuf, [u8; 3]>>> = std::sync::RwLock::new(None);
+
+fn parse_rgb_hex(s: &str) -> Option<[u8; 3]> {
+    let hex = s.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    Some([
+        u8::from_str_radix(&hex[0..2], 16).ok()?,
+        u8::from_str_radix(&hex[2..4], 16).ok()?,
+        u8::from_str_radix(&hex[4..6], 16).ok()?,
+    ])
+}
+
+fn format_rgb_hex([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+fn load_folder_colors_from(file: &std::path::Path) -> HashMap<PathBuf, [u8; 3]> {
+    std::fs::read_to_string(file)
+        .ok()
+        .and_then(|s| serde_json::from_str::<HashMap<PathBuf, String>>(&s).ok())
+        .map(|raw| raw.into_iter().filter_map(|(k, v)| Some((k, parse_rgb_hex(&v)?))).collect())
+        .unwrap_or_default()
+}
+
+fn save_folder_colors_to(file: &std::path::Path, colors: &HashMap<PathBuf, [u8; 3]>) {
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let hex_map: HashMap<&std::path::Path, String> = colors.iter().map(|(k, &v)| (k.as_path(), format_rgb_hex(v))).collect();
+    if let Ok(json) = serde_json::to_string_pretty(&hex_map) {
+        let _ = crate::fs::atomic::write(file, json);
+    }
+}
+
+/// Custom folder accent colors: folder path -> RGB color saved as `#rrggbb` in
+/// `~/.config/ski/folder_colors.json`. Held globally, like custom glyphs, so every place a folder's
+/// icon is drawn can look it up.
+fn with_colors<R>(f: impl FnOnce(&mut HashMap<PathBuf, [u8; 3]>) -> R) -> R {
+    let mut guard = FOLDER_COLORS.write().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(|| {
+        config_file("folder_colors.json")
+            .map(|f| load_folder_colors_from(&f))
+            .unwrap_or_default()
+    });
+    f(map)
+}
+
+pub fn folder_color(folder: &std::path::Path) -> Option<[u8; 3]> {
+    if let Some(map) = FOLDER_COLORS.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return map.get(folder).copied();
+    }
+    with_colors(|m| m.get(folder).copied())
+}
+
+/// Set (or with `None` remove) a folder's accent color; true when something changed.
+pub fn set_folder_color(folder: &std::path::Path, color: Option<[u8; 3]>) -> bool {
+    with_colors(|m| {
+        let changed = match color {
+            Some(c) => m.insert(folder.to_path_buf(), c) != Some(c),
+            None => m.remove(folder).is_some(),
+        };
+        if changed && let Some(file) = config_file("folder_colors.json") {
+            save_folder_colors_to(&file, m);
+        }
+        changed
+    })
+}
+
+/// A folder that was renamed or moved keeps its accent color.
+pub fn move_folder_color(old: &std::path::Path, new: &std::path::Path) {
+    if let Some(c) = folder_color(old) {
+        set_folder_color(old, None);
+        set_folder_color(new, Some(c));
+    }
+}
+
 fn config_file(name: &str) -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("ski").join(name))
 }
@@ -306,5 +384,25 @@ mod tests {
         assert!(!entries.iter().any(|n| n.to_string_lossy().contains(".tmp.")), "temp files left behind: {entries:?}");
 
         assert_eq!(read_paths_from(&file).unwrap().unwrap(), vec![kept]);
+    }
+
+    #[test]
+    fn folder_colors_round_trip_and_skip_invalid_hex() {
+        let dir = TempDir::new("colors");
+        let file = dir.0.join("folder_colors.json");
+        assert!(load_folder_colors_from(&file).is_empty());
+
+        let mut colors = HashMap::new();
+        colors.insert(PathBuf::from("/tmp/work"), [0x8a, 0xb4, 0xf8]);
+        colors.insert(PathBuf::from("/tmp/music"), [0xff, 0x9a, 0xa2]);
+        save_folder_colors_to(&file, &colors);
+
+        let loaded = load_folder_colors_from(&file);
+        assert_eq!(loaded, colors);
+
+        std::fs::write(&file, r##"{"/a":"#AABBCC","/b":"not-a-color","/c":"#123"}"##).unwrap();
+        let parsed = load_folder_colors_from(&file);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed.get(std::path::Path::new("/a")), Some(&[0xaa, 0xbb, 0xcc]));
     }
 }

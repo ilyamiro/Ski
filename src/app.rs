@@ -7,6 +7,7 @@ use crate::i18n::{tr, tr_dyn, trf, trn};
 
 mod chooser_ui;
 pub mod chrome;
+mod color_picker;
 mod dnd;
 mod drives_ui;
 mod file_actions;
@@ -115,6 +116,7 @@ enum MenuAction {
     OpenWith(PathBuf),
     SetIcon(PathBuf),
     SetGlyph(PathBuf),
+    SetColor(PathBuf),
     Copy(Vec<PathBuf>),
     Cut(Vec<PathBuf>),
     Paste,
@@ -358,6 +360,7 @@ impl MenuAction {
             MenuAction::Pin(_) | MenuAction::Unpin(_) => MenuKey::Pin,
             MenuAction::SetIcon(_) => MenuKey::CustomIconImage,
             MenuAction::SetGlyph(_) => MenuKey::CustomIconGlyph,
+            MenuAction::SetColor(_) => MenuKey::CustomIconColor,
             MenuAction::UseAsIcon(_) => MenuKey::UseAsFolderIcon,
             MenuAction::Copy(_) => MenuKey::Copy,
             MenuAction::Cut(_) => MenuKey::Cut,
@@ -682,6 +685,7 @@ pub struct SkiApp {
     pub(crate) dialog: Option<Dialog>,
     picker: Option<Picker>,
     glyph_picker: Option<glyph_picker::GlyphPicker>,
+    color_picker: Option<color_picker::ColorPicker>,
     /// The window showing every icon of an icon style, open on that style.
     pub(crate) icon_gallery: Option<crate::ui::icon_style::IconStyle>,
     /// Which two file kinds (from `ICON_SAMPLES`) the icon style cards show beside the folder; drawn again each time Settings opens.
@@ -857,6 +861,7 @@ impl SkiApp {
             dialog: None,
             picker: None,
             glyph_picker: None,
+            color_picker: None,
             icon_gallery: None,
             icon_card_samples: [0, 1],
             settings_win: None,
@@ -2106,7 +2111,7 @@ impl SkiApp {
                 }
                 return;
             }
-        if self.dialog.is_some() || self.menu.is_some() {
+        if self.dialog.is_some() || self.menu.is_some() || self.glyph_picker.is_some() || self.color_picker.is_some() {
             return;
         }
         // The operations popover keeps the keyboard to itself, apart from the key that toggles it
@@ -2644,9 +2649,10 @@ impl eframe::App for SkiApp {
             self.navigate_to(dir);
         }
         material::track_input_mode(&ctx, self.dialog.is_some() || self.menu.is_some() || self.jobs_popover);
-        let escape_is_taken = self.dialog.is_some() || self.menu.is_some() || self.jobs_popover || self.picker.is_some() || self.glyph_picker.is_some()
+        let escape_is_taken = self.dialog.is_some() || self.menu.is_some() || self.jobs_popover || self.picker.is_some() || self.glyph_picker.is_some() || self.color_picker.is_some()
             || self.show_settings || self.capturing_key || self.is_editing_path || !self.search_query.is_empty() || !self.selection.is_empty();
         self.glyph_picker_escape(&ctx);
+        self.color_picker_escape(&ctx);
         self.handle_keyboard_inputs(&ctx);
         self.chooser_escape(&ctx, escape_is_taken);
         self.sync_selection(false);
@@ -2815,6 +2821,7 @@ impl eframe::App for SkiApp {
         self.render_dialog(&ctx);
         self.render_toast(&ctx);
         self.render_glyph_picker(&ctx);
+        self.render_color_picker(&ctx);
         self.theme = window_theme;
         self.render_picker(&ctx);
         self.render_settings_window(&ctx);
@@ -3464,7 +3471,8 @@ impl SkiApp {
                             _ if is_dir => icons::FOLDER,
                             _ => FileItem::from_path(pin).map_or(icons::FILE, |i| i.file_type.icon()),
                         };
-                        let resp = nav_item(ui, ("pin", pin), icon, &name, &self.theme, selected);
+                        let tint = is_dir.then(|| crate::fs::places::folder_color(pin)).flatten().map(|[r, g, b]| egui::Color32::from_rgb(r, g, b));
+                        let resp = material::nav_item_tinted(ui, ("pin", pin), icon, tint, &name, &self.theme, selected);
                         rects.push(resp.rect);
                         if is_dir {
                             zones.push(dnd::DropZone { rect: resp.rect, dest: pin.clone() });
@@ -3502,9 +3510,10 @@ impl SkiApp {
                     let ticking = editing && place.builtin.is_some();
                     let reserve = if ticking || place.drive.as_ref().is_some_and(|d| d.mounted && d.removable) { material::NAV_TRAILING } else { 0.0 };
                     let hidden = place.builtin.is_some_and(|b| !self.place_shown(b));
-                    // A glyph chosen for the folder replaces the place's own icon
+                    // A glyph or accent color chosen for the folder applies to the place's icon too
                     let own = crate::fs::places::folder_glyph(&place.path).map(String::from);
                     let place_icon = own.as_deref().unwrap_or(place.icon);
+                    let place_tint = (place.kind == PlaceKind::Folder).then(|| crate::fs::places::folder_color(&place.path)).flatten().map(|[r, g, b]| egui::Color32::from_rgb(r, g, b));
                     // Mounted drives and the computer's own disk show how full they are
                     let shows_space = place.drive.as_ref().map_or(place.builtin == Some(SidebarPlace::Computer), |d| d.mounted);
                     let space = shows_space.then(|| drives_ui::space_hint(&self.drive_state.spaces, &place.path, self.settings.decimal_units)).flatten();
@@ -3514,7 +3523,7 @@ impl SkiApp {
                                 ui.multiply_opacity(0.45);
                             }
                             let usage = space.as_ref().map(|(used, _)| *used);
-                            material::nav_item_usage(ui, ("place", idx), place_icon, &tr_dyn(&place.name), &self.theme, browsing && here, reserve, usage)
+                            material::nav_item_usage(ui, ("place", idx), place_icon, place_tint, &tr_dyn(&place.name), &self.theme, browsing && here, reserve, usage)
                         })
                         .inner;
                     let resp = match space {
@@ -4719,6 +4728,7 @@ impl SkiApp {
             MenuAction::OpenWith(path) => self.open_open_with(path),
             MenuAction::SetIcon(folder) => self.open_icon_dialog(folder),
             MenuAction::SetGlyph(folder) => self.open_glyph_picker(folder),
+            MenuAction::SetColor(folder) => self.open_color_picker(folder),
             MenuAction::UseAsIcon(image) => {
                 if let Some(folder) = image.parent().map(Path::to_path_buf) {
                     self.apply_folder_icon(&folder, Some(&image));
@@ -4930,7 +4940,8 @@ impl SkiApp {
         let icon_entry = |path: &PathBuf| -> MenuEntry {
             (icons::IMAGE, tr("Custom icon"), MenuAction::Submenu(vec![
                 (icons::IMAGE, tr("Image…"), MenuAction::SetIcon(path.clone())),
-                (icons::PALETTE, tr("Glyph…"), MenuAction::SetGlyph(path.clone())),
+                (icons::SHAPE, tr("Glyph…"), MenuAction::SetGlyph(path.clone())),
+                (icons::PALETTE, tr("Accent color…"), MenuAction::SetColor(path.clone())),
             ]))
         };
         // Several entries fold into a submenu; a lone one stays where it is
@@ -5768,6 +5779,7 @@ impl SkiApp {
             save_folder_icons(&self.folder_icons);
         }
         crate::fs::places::move_folder_glyph(old, target);
+        crate::fs::places::move_folder_color(old, target);
         if let Some(app) = self.open_overrides.remove(old) {
             self.open_overrides.insert(target.to_path_buf(), app);
             apps::save_overrides(&self.open_overrides);
@@ -6426,6 +6438,7 @@ impl SkiApp {
             Some(img) => {
                 self.thumbs.ensure(img);
                 crate::fs::places::set_folder_glyph(folder, None);
+                crate::fs::places::set_folder_color(folder, None);
                 self.folder_icons.insert(folder.to_path_buf(), img.to_path_buf());
                 self.set_toast(tr("Folder icon set"));
             }
@@ -6478,6 +6491,7 @@ impl SkiApp {
         let mut perm_action = perms::PermAction::default();
         let mut change_icon = false;
         let mut change_glyph = false;
+        let mut change_color = false;
         let mut reset_icon = false;
         let mut toggle_bookmark_path: Option<PathBuf> = None;
         let mut close = false;
@@ -6530,25 +6544,37 @@ impl SkiApp {
             });
             if item.is_dir {
                 ui.add_space(6.0);
-                // The two ways to set an icon side by side, centred as a pair (the pair's width is
-                // known from the frame before)
-                let pair_id = ui.make_persistent_id("props_icon_pair");
-                let pair_w = ui.ctx().data(|d| d.get_temp::<f32>(pair_id)).unwrap_or(0.0);
-                let row = ui.horizontal(|ui| {
-                    ui.add_space(((full - pair_w) / 2.0).max(0.0));
-                    if material::button(ui, "props_icon", Some(icons::IMAGE), tr("Custom icon…"), &theme, ButtonKind::Tonal, true).clicked() {
-                        change_icon = true;
-                    }
-                    if material::button(ui, "props_glyph", Some(icons::PALETTE), tr("Glyph…"), &theme, ButtonKind::Tonal, true).clicked() {
-                        change_glyph = true;
-                    }
-                });
-                let used = row.response.rect.width() - ((full - pair_w) / 2.0).max(0.0);
-                if (used - pair_w).abs() > 0.5 {
-                    ui.ctx().data_mut(|d| d.insert_temp(pair_id, used));
-                    ui.ctx().request_repaint();
+                // The three ways to customize a folder's icon, centered on one row when they fit
+                // or split cleanly onto two centered rows for longer translations
+                let btn_w = |label: &str| {
+                    ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(material::FONT_BODY), theme.text).size().x + 56.0
+                };
+                let gap = ui.spacing().item_spacing.x;
+                let (l_icon, l_glyph, l_color) = (tr("Custom icon…"), tr("Glyph…"), tr("Accent color…"));
+                let (w_icon, w_glyph, w_color) = (btn_w(l_icon), btn_w(l_glyph), btn_w(l_color));
+                let all_w = w_icon + w_glyph + w_color + 2.0 * gap;
+                if all_w <= full {
+                    ui.horizontal(|ui| {
+                        ui.add_space(((full - all_w) / 2.0).max(0.0));
+                        change_icon |= material::button(ui, "props_icon", Some(icons::IMAGE), l_icon, &theme, ButtonKind::Tonal, true).clicked();
+                        change_glyph |= material::button(ui, "props_glyph", Some(icons::SHAPE), l_glyph, &theme, ButtonKind::Tonal, true).clicked();
+                        change_color |= material::button(ui, "props_color", Some(icons::PALETTE), l_color, &theme, ButtonKind::Tonal, true).clicked();
+                    });
+                } else {
+                    let row1_w = w_icon + w_glyph + gap;
+                    ui.horizontal(|ui| {
+                        ui.add_space(((full - row1_w) / 2.0).max(0.0));
+                        change_icon |= material::button(ui, "props_icon", Some(icons::IMAGE), l_icon, &theme, ButtonKind::Tonal, true).clicked();
+                        change_glyph |= material::button(ui, "props_glyph", Some(icons::SHAPE), l_glyph, &theme, ButtonKind::Tonal, true).clicked();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(((full - w_color) / 2.0).max(0.0));
+                        change_color |= material::button(ui, "props_color", Some(icons::PALETTE), l_color, &theme, ButtonKind::Tonal, true).clicked();
+                    });
                 }
-                if (self.folder_icons.contains_key(&item.path) || crate::fs::places::folder_glyph(&item.path).is_some())
+                if (self.folder_icons.contains_key(&item.path)
+                    || crate::fs::places::folder_glyph(&item.path).is_some()
+                    || crate::fs::places::folder_color(&item.path).is_some())
                     && material::button(ui, "props_icon_reset", Some(icons::TRASH), tr("Reset icon"), &theme, ButtonKind::Text, true).clicked()
                 {
                     reset_icon = true;
@@ -6645,9 +6671,14 @@ impl SkiApp {
         if reset_icon {
             self.apply_folder_icon(&folder, None);
             crate::fs::places::set_folder_glyph(&folder, None);
+            crate::fs::places::set_folder_color(&folder, None);
         }
         if change_glyph {
             self.open_glyph_picker(folder);
+            return false;
+        }
+        if change_color {
+            self.open_color_picker(folder);
             return false;
         }
         if change_icon {
@@ -6936,6 +6967,15 @@ mod tests {
         let groups: Vec<_> = labels(&app.menu_entries(&place)).into_iter().filter(|g| !g.is_empty()).collect();
         assert_eq!(groups.len(), 1, "{groups:?}");
         assert!(groups[0].iter().any(|l| l == "Hide from sidebar"), "{groups:?}");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn folder_custom_icon_menu_offers_accent_color_beside_glyph() {
+        let (app, work) = sidebar_menu_app("folder_accent_menu", Settings::default());
+        let folder = FileItem::from_path(&work.join("Downloads")).unwrap();
+        let all = labels(&app.menu_entries(&MenuTarget::Item(folder))).concat();
+        assert!(all.iter().any(|l| l == "Custom icon[Image…,Glyph…,Accent color…]"), "{all:?}");
         let _ = std::fs::remove_dir_all(&work);
     }
 

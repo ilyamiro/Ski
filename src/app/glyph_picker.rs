@@ -47,6 +47,9 @@ impl SkiApp {
         let screen = ctx.content_rect();
         let name = picker.folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let has_glyph = crate::fs::places::folder_glyph(&picker.folder).is_some();
+        let accent = crate::fs::places::folder_color(&picker.folder)
+            .map(|[r, g, b]| egui::Color32::from_rgb(r, g, b))
+            .unwrap_or(theme.mauve);
         let glyphs = icon_style::all_glyphs();
         let (mut confirmed, mut cancelled, mut reset) = (false, false, false);
 
@@ -104,7 +107,7 @@ impl SkiApp {
                                             let fill = if selected { theme.surface2 } else { theme.surface0 };
                                             ui.painter().rect_filled(rect.shrink(3.0), egui::CornerRadius::same(material::radius_md()), fill);
                                         }
-                                        let color = if selected { theme.mauve } else { theme.text };
+                                        let color = if selected { accent } else { theme.text };
                                         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, c, icons::font(22.0), color);
                                         if resp.double_clicked() {
                                             picker.chosen = Some(c);
@@ -128,7 +131,7 @@ impl SkiApp {
                             }
                             if let Some(c) = picker.chosen {
                                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                    ui.label(egui::RichText::new(c.to_string()).font(icons::font(24.0)).color(theme.mauve));
+                                    ui.label(egui::RichText::new(c.to_string()).font(icons::font(24.0)).color(accent));
                                 });
                             }
                         });

@@ -125,6 +125,7 @@ pub enum MenuKey {
     Pin,
     CustomIconImage,
     CustomIconGlyph,
+    CustomIconColor,
     UseAsFolderIcon,
     Copy,
     Cut,
@@ -268,7 +269,8 @@ impl MenuKey {
             K::Bookmark => icons::HEART,
             K::Pin => icons::PIN,
             K::CustomIconImage | K::UseAsFolderIcon => icons::IMAGE,
-            K::CustomIconGlyph => icons::PALETTE,
+            K::CustomIconGlyph => icons::SHAPE,
+            K::CustomIconColor => icons::PALETTE,
             K::Copy | K::CopyPath => icons::COPY,
             K::Cut => icons::CUT,
             K::Paste => icons::PASTE,
@@ -309,6 +311,7 @@ impl MenuKey {
             K::Pin => tr("Pin to sidebar"),
             K::CustomIconImage => tr("Image…"),
             K::CustomIconGlyph => tr("Glyph…"),
+            K::CustomIconColor => tr("Accent color…"),
             K::UseAsFolderIcon => tr("Use as folder icon"),
             K::Copy => tr("Copy"),
             K::Cut => tr("Cut"),
@@ -358,7 +361,7 @@ pub fn default_menu_layout(kind: MenuKind) -> Vec<Vec<MenuNode>> {
     let manage = || {
         vec![Entry(K::Rename), Entry(K::Trash), Entry(K::DeleteForever), Entry(K::CopyTo), Entry(K::MoveTo), more(true)]
     };
-    let custom_icon = || Submenu(SubmenuId::CustomIcon, vec![K::CustomIconImage, K::CustomIconGlyph]);
+    let custom_icon = || Submenu(SubmenuId::CustomIcon, vec![K::CustomIconImage, K::CustomIconGlyph, K::CustomIconColor]);
     let info = || vec![Entry(K::CalculateSize), Entry(K::CopyPath), Entry(K::Properties)];
     match kind {
         MenuKind::File => vec![

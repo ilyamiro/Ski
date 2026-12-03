@@ -505,16 +505,18 @@ pub fn paint_item_icon(painter: &egui::Painter, item: &FileItem, center: Pos2, s
 
 /// The type icon of a file as `style` draws it, whichever style is chosen.
 pub fn paint_item_icon_in(style: IconStyle, painter: &egui::Painter, item: &FileItem, center: Pos2, size: f32, (glyph, color): (&str, Color32), fade: f32) {
-    // A glyph the user picked for a folder is theirs to keep, in every style
+    // A glyph or accent color the user picked for a folder is theirs to keep, in every style
     let own_glyph = item.is_dir && crate::fs::places::folder_glyph(&item.path).is_some();
-    if style == IconStyle::System && !own_glyph && super::system_icons::paint_item(painter, item, center, size, fade) {
+    let own_color = item.is_dir && crate::fs::places::folder_color(&item.path).is_some();
+    if style == IconStyle::System && !own_glyph && !own_color && super::system_icons::paint_item(painter, item, center, size, fade) {
         return;
     }
     if item.is_dir {
         if let Some(glyph) = crate::fs::places::folder_glyph(&item.path) {
             return icon_style::paint_glyph(style, painter, center, glyph.encode_utf8(&mut [0; 4]), size, color.gamma_multiply(fade));
         }
-        return icon_style::paint_folder(style, painter, center, size, color.gamma_multiply(fade));
+        let folder_style = if style == IconStyle::System && own_color { IconStyle::Classic } else { style };
+        return icon_style::paint_folder(folder_style, painter, center, size, color.gamma_multiply(fade));
     }
     let office = office_kind(&item.name).filter(|_| style == IconStyle::Classic);
     let Some(tex) = office.and_then(|kind| office_texture(painter.ctx(), kind, size * 1.2)) else {
@@ -1027,6 +1029,19 @@ pub fn nav_item(
     nav_item_with(ui, id_source, icon, label, theme, selected, 0.0)
 }
 
+/// `nav_item` whose icon keeps a folder's custom accent color.
+pub fn nav_item_tinted(
+    ui: &mut egui::Ui,
+    id_source: impl std::hash::Hash + std::fmt::Debug,
+    icon: &str,
+    icon_tint: Option<Color32>,
+    label: &str,
+    theme: &SerpantinumTheme,
+    selected: bool,
+) -> egui::Response {
+    nav_item_sense(ui, id_source, icon, icon_tint, label, theme, selected, 0.0, None, egui::Sense::click_and_drag())
+}
+
 /// Room a round row button (eject) takes at the right end of a sidebar entry.
 pub const NAV_TRAILING: f32 = 36.0;
 
@@ -1040,7 +1055,7 @@ pub fn nav_item_with(
     selected: bool,
     trailing: f32,
 ) -> egui::Response {
-    nav_item_sense(ui, id_source, icon, label, theme, selected, trailing, None, egui::Sense::click_and_drag())
+    nav_item_sense(ui, id_source, icon, None, label, theme, selected, trailing, None, egui::Sense::click_and_drag())
 }
 
 /// `nav_item_with` for a drive: a thin bar under the name shows how full it is (0 to 1), as in Nautilus.
@@ -1049,13 +1064,14 @@ pub fn nav_item_usage(
     ui: &mut egui::Ui,
     id_source: impl std::hash::Hash + std::fmt::Debug,
     icon: &str,
+    icon_tint: Option<Color32>,
     label: &str,
     theme: &SerpantinumTheme,
     selected: bool,
     trailing: f32,
     usage: Option<f32>,
 ) -> egui::Response {
-    nav_item_sense(ui, id_source, icon, label, theme, selected, trailing, usage, egui::Sense::click_and_drag())
+    nav_item_sense(ui, id_source, icon, icon_tint, label, theme, selected, trailing, usage, egui::Sense::click_and_drag())
 }
 
 /// `nav_item_with` for a list that has one Tab stop: only the entry with `tab_stop` is focusable,
@@ -1070,7 +1086,7 @@ pub fn nav_item_roving(
     tab_stop: bool,
 ) -> egui::Response {
     let sense = if tab_stop { egui::Sense::click() } else { egui::Sense::CLICK };
-    nav_item_sense(ui, id_source, icon, label, theme, selected, 0.0, None, sense)
+    nav_item_sense(ui, id_source, icon, None, label, theme, selected, 0.0, None, sense)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1078,6 +1094,7 @@ fn nav_item_sense(
     ui: &mut egui::Ui,
     id_source: impl std::hash::Hash + std::fmt::Debug,
     icon: &str,
+    icon_tint: Option<Color32>,
     label: &str,
     theme: &SerpantinumTheme,
     selected: bool,
@@ -1095,7 +1112,7 @@ fn nav_item_sense(
     paint_fill(ui.painter(), r, pill(r), selectable_bg(theme, &fx, sel_t), &fx);
 
     let color = lerp_color(theme.subtext0, theme.text, fx.hover.max(sel_t));
-    paint_icon(ui.painter(), Pos2::new(rect.left() + INSET_ICON, rect.center().y), icon, ICON_MD, color);
+    paint_icon(ui.painter(), Pos2::new(rect.left() + INSET_ICON, rect.center().y), icon, ICON_MD, icon_tint.unwrap_or(color));
     let label_width = rect.width() - INSET_LABEL - 14.0 - trailing;
     let Some(used) = usage else {
         paint_label(ui, rect.left() + INSET_LABEL, rect.center().y, label, FONT_BODY, color, label_width);
@@ -1118,7 +1135,10 @@ fn nav_item_sense(
 /// Glyph and smoothly interpolated selection color of a file's type icon.
 pub fn item_icon_animated(item: &FileItem, theme: &SerpantinumTheme, sel_t: f32) -> (&'static str, Color32) {
     if item.is_dir {
-        return (icons::FOLDER, lerp_color(theme.blue, theme.mauve, sel_t));
+        let color = crate::fs::places::folder_color(&item.path)
+            .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+            .unwrap_or_else(|| lerp_color(theme.blue, theme.mauve, sel_t));
+        return (icons::FOLDER, color);
     }
     if item.file_type == FileType::Symlink {
         return (icons::SYMLINK, lerp_color(theme.subtext0, theme.mauve, sel_t));

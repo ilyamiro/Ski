@@ -481,8 +481,8 @@ fn color_picker_popup(ctx: &egui::Context, theme: &SerpantinumTheme, key: &str, 
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 10.0);
-                changed |= saturation_square(ui, &mut hsva, fill);
-                changed |= hue_bar(ui, &mut hsva, fill);
+                changed |= saturation_square(ui, &mut hsva, egui::vec2(PICKER_WIDTH, PICKER_SQUARE), fill);
+                changed |= hue_bar(ui, &mut hsva, egui::vec2(PICKER_WIDTH, PICKER_BAR), fill);
                 let [r, g, b] = hsva.to_srgb();
                 let shown = Color32::from_rgb(r, g, b);
                 let (footer, _) = ui.allocate_exact_size(egui::vec2(PICKER_WIDTH, 24.0), egui::Sense::hover());
@@ -505,8 +505,8 @@ fn color_picker_popup(ctx: &egui::Context, theme: &SerpantinumTheme, key: &str, 
 }
 
 /// The square: saturation across, brightness down, in the current hue.
-fn saturation_square(ui: &mut egui::Ui, hsva: &mut Hsva, backdrop: Color32) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(PICKER_WIDTH, PICKER_SQUARE), egui::Sense::click_and_drag());
+pub(super) fn saturation_square(ui: &mut egui::Ui, hsva: &mut Hsva, size: egui::Vec2, backdrop: Color32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
     let mut changed = false;
     if let Some(p) = resp.interact_pointer_pos() {
         hsva.s = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
@@ -530,8 +530,8 @@ fn saturation_square(ui: &mut egui::Ui, hsva: &mut Hsva, backdrop: Color32) -> b
 }
 
 /// The bar under it: the hue, red through the rainbow and back to red.
-fn hue_bar(ui: &mut egui::Ui, hsva: &mut Hsva, backdrop: Color32) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(PICKER_WIDTH, PICKER_BAR), egui::Sense::click_and_drag());
+pub(super) fn hue_bar(ui: &mut egui::Ui, hsva: &mut Hsva, size: egui::Vec2, backdrop: Color32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
     let mut changed = false;
     if let Some(p) = resp.interact_pointer_pos() {
         hsva.h = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
@@ -554,13 +554,13 @@ fn hue_bar(ui: &mut egui::Ui, hsva: &mut Hsva, backdrop: Color32) -> bool {
         }
     }
     painter.add(egui::Shape::mesh(mesh));
-    round_off(painter, rect, PICKER_BAR / 2.0, backdrop);
+    round_off(painter, rect, size.y / 2.0, backdrop);
 
     let at = egui::pos2(rect.left() + hsva.h * rect.width(), rect.center().y);
     let [r, g, b] = Hsva::new(hsva.h, 1.0, 1.0, 1.0).to_srgb();
-    painter.circle_filled(at, PICKER_BAR / 2.0 + 2.0, Color32::from_rgb(r, g, b));
-    painter.circle_stroke(at, PICKER_BAR / 2.0 + 2.0, egui::Stroke::new(2.0, Color32::WHITE));
-    painter.circle_stroke(at, PICKER_BAR / 2.0 + 3.5, egui::Stroke::new(1.0, Color32::from_black_alpha(90)));
+    painter.circle_filled(at, size.y / 2.0 + 2.0, Color32::from_rgb(r, g, b));
+    painter.circle_stroke(at, size.y / 2.0 + 2.0, egui::Stroke::new(2.0, Color32::WHITE));
+    painter.circle_stroke(at, size.y / 2.0 + 3.5, egui::Stroke::new(1.0, Color32::from_black_alpha(90)));
     changed
 }
 
