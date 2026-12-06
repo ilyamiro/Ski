@@ -19,9 +19,9 @@ A release has four parts: test, tag and publish, bring the nixpkgs package up to
    - The `i18n` tests check every translation file (`src/i18n/<code>.json`): each must parse, cover every key in the sources, keep the `{}` holes, have enough plural forms, and contain no duplicate or unused entries.
 3. Smoke-test the release binary for a few seconds, in a non-English language too:
    ```sh
-   nix-shell --run "LANG=vi_VN.UTF-8 timeout 5 ./target/release/ski"
+   nix-shell --run "LANG=vi_VN.UTF-8 timeout 5 ./target/release/ski --resident"
    ```
-   Exit code 124 (stopped by `timeout`) with no output is a pass. A message like `the vi translation is broken` means that JSON file doesn't parse.
+   Run `--resident` directly: a plain `ski` starts a detached resident and exits 0 at once, which tests nothing, and if a resident is already running (`pgrep -a ski`) it hands off to that one. Stop a running dev resident first, but leave `ski --portal` alone. Exit code 124 (stopped by `timeout`) with no output is a pass. A message like `the vi translation is broken` means that JSON file doesn't parse.
 
 ## 2. Release
 
