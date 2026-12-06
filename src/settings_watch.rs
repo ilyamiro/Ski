@@ -131,6 +131,13 @@ mod tests {
         false
     }
 
+    /// One write can raise several events (a new file is created, then closed), so let the
+    /// late ones land and clear the flag they set before checking that the other flag stayed off.
+    fn settle(changed: impl Fn() -> bool) {
+        std::thread::sleep(Duration::from_millis(100));
+        changed();
+    }
+
     #[test]
     fn watches_settings_and_pins_independently() {
         let dir = TempDir::new("split");
@@ -148,17 +155,20 @@ mod tests {
         // Atomic rename of pins.json triggers only pins_changed()
         crate::fs::atomic::write(&pins, br#"["/tmp"]"#).unwrap();
         assert!(wait_for(|| watch.pins_changed()), "expected pins_changed after atomic write");
+        settle(|| watch.pins_changed());
         assert!(!watch.pins_changed(), "flag should reset after read");
         assert!(!watch.settings_changed());
 
         // In-place write to settings.json triggers only settings_changed()
         std::fs::write(&settings, "{}").unwrap();
         assert!(wait_for(|| watch.settings_changed()), "expected settings_changed after write");
+        settle(|| watch.settings_changed());
         assert!(!watch.pins_changed());
 
         // Removing pins.json triggers pins_changed() again
         std::fs::remove_file(&pins).unwrap();
         assert!(wait_for(|| watch.pins_changed()), "expected pins_changed after removal");
+        settle(|| watch.pins_changed());
         assert!(!watch.settings_changed());
     }
 }
