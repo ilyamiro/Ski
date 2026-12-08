@@ -1,7 +1,8 @@
 //! Dragging files inside the window: pick up the selection by an item's icon or name, drop it on a
 //! folder, a sidebar place, a breadcrumb or a tab. As in Nautilus, files move within a drive and
 //! are copied onto another one; Ctrl copies and Shift moves. Where the compositor can carry the
-//! drag (Wayland), it does from the start, so it goes over any window. Files dropped into the
+//! drag (Wayland), it does from the start, so it goes over any window; a folder let go outside the
+//! window where nothing takes it opens in a new window. Files dropped into the
 //! folder on show are selected where the sort puts them, and scrolled to.
 use super::*;
 use std::time::{Duration, Instant};
@@ -183,6 +184,12 @@ impl SkiApp {
         let poll = wl.poll();
         if self.picking() {
             return;
+        }
+        // A folder carried out of the window and let go where nothing takes it opens in a window of its own
+        if let [folder] = poll.abandoned.as_slice()
+            && folder.is_dir()
+        {
+            self.open_window(folder);
         }
         let scale = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0) / ctx.pixels_per_point();
         let to_ui = |(x, y): (f64, f64)| egui::pos2(x as f32 * scale, y as f32 * scale);

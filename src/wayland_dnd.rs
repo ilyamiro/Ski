@@ -14,6 +14,7 @@ use std::io::Write;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use wayland_backend::client::{Backend, ObjectId};
@@ -42,6 +43,11 @@ const OWN_TEXT_MIME: &str = "application/x-ski-text";
 /// Text types other programs offer, the most precise first.
 const TEXT_MIMES: [&str; 5] = [PLAIN_TEXT, "UTF8_STRING", "text/plain", "STRING", "TEXT"];
 const ICON_SIZE: i32 = 64;
+/// The evdev code of Escape, which some compositors take to call a drag off.
+const KEY_ESC: u32 = 1;
+/// A drag let go over this window that nothing in it takes leaves the window just before it is
+/// called off (Hyprland); one that left longer ago than this was let go somewhere else.
+const LEAVE_GRACE: Duration = Duration::from_millis(150);
 
 /// A drag that is over the window.
 pub struct Hover {
@@ -68,6 +74,9 @@ pub struct Poll {
     pub dropped: Option<Dropped>,
     /// Something is still on its way; call again soon.
     pub busy: bool,
+    /// The files of a drag this window started that was let go outside it where nothing took them
+    /// (the desktop, a panel); empty otherwise.
+    pub abandoned: Vec<PathBuf>,
 }
 
 #[derive(Default)]
@@ -126,6 +135,10 @@ struct Outgoing {
     uris: String,
     text: String,
     icon: Option<(WlSurface, WlBuffer, WlShmPool)>,
+    /// When the drag last left this window.
+    left: Option<Instant>,
+    /// Escape was pressed while it was on.
+    escaped: bool,
 }
 
 /// Text this window put on the clipboard, served until another program takes the clipboard.
@@ -149,6 +162,7 @@ struct State {
     hover: Option<Incoming>,
     dropping: Option<Incoming>,
     out: Option<Outgoing>,
+    abandoned: Vec<PathBuf>,
 }
 
 /// The window's handle on the process's data device, which goes back to `KEPT` when the window closes.
@@ -316,7 +330,7 @@ impl Device {
         let Core { queue, state } = &mut *core;
         let _ = queue.poll_dispatch_pending(&mut cx, state);
 
-        let mut poll = Poll::default();
+        let mut poll = Poll { abandoned: std::mem::take(&mut state.abandoned), ..Poll::default() };
         if let Some(h) = &mut state.hover {
             h.reader.pump();
             poll.busy |= !h.reader.done();
@@ -402,7 +416,7 @@ impl Device {
             surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
             surface.commit();
         }
-        state.out = Some(Outgoing { source, paths: paths.to_vec(), uris, text, icon });
+        state.out = Some(Outgoing { source, paths: paths.to_vec(), uris, text, icon, left: None, escaped: false });
         state.press_serial = None;
         let _ = self.connection.flush();
         true
@@ -665,7 +679,13 @@ impl Dispatch<WlKeyboard, ()> for State {
     fn event(state: &mut Self, _: &WlKeyboard, event: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         // The keymap's descriptor is closed as the event is dropped
         match event {
-            wl_keyboard::Event::Enter { serial, .. } | wl_keyboard::Event::Key { serial, .. } => state.input_serial = Some(serial),
+            wl_keyboard::Event::Key { serial, key, state: key_state, .. } => {
+                state.input_serial = Some(serial);
+                if key == KEY_ESC && key_state == WEnum::Value(wl_keyboard::KeyState::Pressed) && let Some(out) = &mut state.out {
+                    out.escaped = true;
+                }
+            }
+            wl_keyboard::Event::Enter { serial, .. } => state.input_serial = Some(serial),
             _ => {}
         }
     }
@@ -744,6 +764,9 @@ impl Dispatch<WlDataDevice, ()> for State {
             }
             wl_data_device::Event::Leave => {
                 if let Some(old) = state.hover.take() {
+                    if old.own && let Some(out) = &mut state.out {
+                        out.left = Some(Instant::now());
+                    }
                     state.offers.remove(&old.offer.id());
                     old.offer.destroy();
                 }
@@ -815,7 +838,18 @@ impl Dispatch<WlDataSource, ()> for State {
                     }
                 }
             }
-            wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished => state.end_drag(),
+            wl_data_source::Event::Cancelled => {
+                if let Some(out) = &state.out
+                    && out.source == *source
+                    && !out.escaped
+                    && !state.hover.as_ref().is_some_and(|h| h.own)
+                    && !out.left.is_some_and(|t| t.elapsed() < LEAVE_GRACE)
+                {
+                    state.abandoned = out.paths.clone();
+                }
+                state.end_drag();
+            }
+            wl_data_source::Event::DndFinished => state.end_drag(),
             _ => {}
         }
     }
