@@ -2425,9 +2425,10 @@ pub fn dialog_footer(ui: &mut egui::Ui, theme: &SerpantinumTheme, spec: FooterSp
             out.primary = primary.clicked() && spec.enabled;
             out.cancel = cancel.clicked();
             // A new dialog without a text field puts focus on its default button, so Enter confirms.
-            // Destructive ones start on Cancel instead.
+            // Destructive ones start on their primary button too, like the delete confirmations in
+            // Nautilus and Dolphin, so Shift+Delete followed by Enter deletes instead of doing nothing.
             if dialog_fresh(ui.ctx()) && ui.memory(|m| m.focused()).is_none() {
-                if spec.danger || !spec.enabled { cancel.request_focus() } else { primary.request_focus() }
+                if spec.enabled { primary.request_focus() } else { cancel.request_focus() }
             }
         });
     });
