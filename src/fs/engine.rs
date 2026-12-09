@@ -81,7 +81,7 @@ impl Shared {
     }
 }
 
-fn cancelled() -> io::Error {
+pub fn cancelled() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "cancelled")
 }
 
@@ -204,7 +204,7 @@ pub struct Job {
 impl Job {
     /// Pausing and cancelling make sense where the work moves through files one at a time.
     pub fn controllable(&self) -> bool {
-        matches!(self.kind, JobKind::Copy | JobKind::Move | JobKind::Delete)
+        matches!(self.kind, JobKind::Copy | JobKind::Move | JobKind::Extract | JobKind::Compress | JobKind::Delete)
     }
 
     pub fn paused(&self) -> bool {
@@ -473,7 +473,7 @@ struct Record {
     lossy: bool,
 }
 
-fn measure(path: &Path, files: &mut u64, bytes: &mut u64) {
+pub fn measure(path: &Path, files: &mut u64, bytes: &mut u64) {
     let Ok(meta) = path.symlink_metadata() else { return };
     if meta.is_dir() {
         if let Ok(entries) = std::fs::read_dir(path) {

@@ -1,9 +1,12 @@
 //! File operations: copy, move, compress and extract. Everything here blocks, so the app runs
 //! it on a worker thread through the engine (`fs::engine`).
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
 
+use super::engine::{self, Shared};
 use crate::i18n::tr;
 
 /// Copies keep their permissions where the file system has them. Windows shares (SMB through
@@ -127,9 +130,9 @@ impl ArchiveFormat {
     pub fn available(self) -> bool {
         match self {
             ArchiveFormat::Zip | ArchiveFormat::TarGz => true,
-            ArchiveFormat::TarXz => have("xz") && have("tar"),
-            ArchiveFormat::TarBz2 => have("bzip2") && have("tar"),
-            ArchiveFormat::TarZst => have("zstd") && have("tar"),
+            ArchiveFormat::TarXz => have("xz"),
+            ArchiveFormat::TarBz2 => have("bzip2"),
+            ArchiveFormat::TarZst => have("zstd"),
             ArchiveFormat::SevenZ => have("7z") || have("7za"),
         }
     }
@@ -163,16 +166,6 @@ fn seven_zip_info_has_rar(info: &str) -> bool {
         .any(|l| l.split_whitespace().any(|w| w.eq_ignore_ascii_case("rar") || w.eq_ignore_ascii_case("rar5")))
 }
 
-fn run(mut command: Command) -> io::Result<()> {
-    let output = command.stdin(Stdio::null()).output()?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let text = String::from_utf8_lossy(if output.stderr.is_empty() { &output.stdout } else { &output.stderr });
-        Err(io::Error::other(text.lines().last().unwrap_or("command failed").to_owned()))
-    }
-}
-
 /// Whether `path` looks like an archive this module can unpack.
 pub fn is_archive(path: &Path) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -202,44 +195,55 @@ pub fn archive_stem(path: &Path) -> String {
     split_name(&name).0.to_owned()
 }
 
-/// Pack `sources` (all in the same folder) into the archive `out`.
-pub fn compress(sources: &[PathBuf], out: &Path, format: ArchiveFormat) -> io::Result<()> {
+/// Pack `sources` (all in the same folder) into the archive `out`, counting the bytes packed into
+/// `shared`; pausing and cancelling the job work through it too.
+pub fn compress(sources: &[PathBuf], out: &Path, format: ArchiveFormat, shared: &Shared) -> io::Result<()> {
     let base = sources
         .first()
         .and_then(|p| p.parent())
         .ok_or_else(|| io::Error::other(tr("Nothing to compress")))?
         .to_path_buf();
     let names: Vec<_> = sources.iter().filter_map(|p| p.file_name().map(|n| n.to_owned())).collect();
+    let (mut files, mut bytes) = (0, 0);
+    for source in sources {
+        engine::measure(source, &mut files, &mut bytes);
+    }
+    shared.files_total.store(files, Relaxed);
+    shared.bytes_total.store(bytes, Relaxed);
     let result = match format {
-        ArchiveFormat::Zip => write_zip(&base, &names, out),
+        ArchiveFormat::Zip => write_zip(&base, &names, out, shared),
         ArchiveFormat::TarGz => {
             let encoder = flate2::write::GzEncoder::new(std::fs::File::create(out)?, flate2::Compression::default());
-            let mut builder = tar::Builder::new(encoder);
-            builder.follow_symlinks(false);
-            for name in &names {
-                let path = base.join(name);
-                if path.is_dir() && !path.is_symlink() {
-                    builder.append_dir_all(name, &path)?;
-                } else {
-                    builder.append_path_with_name(&path, name)?;
-                }
-            }
-            builder.into_inner()?.finish().map(|_| ())
+            write_tar(encoder, &base, &names, shared)?.finish().map(|_| ())
         }
         ArchiveFormat::TarXz | ArchiveFormat::TarBz2 | ArchiveFormat::TarZst => {
-            let flag = match format {
-                ArchiveFormat::TarXz => "--xz",
-                ArchiveFormat::TarBz2 => "--bzip2",
-                _ => "--zstd",
-            };
-            let mut cmd = Command::new("tar");
-            cmd.arg("-c").arg(flag).arg("-f").arg(out).arg("-C").arg(&base).arg("--").args(&names);
-            run(cmd)
+            // The tar stream is made here and piped through the compressor, so every byte is counted
+            let mut cmd = Command::new(match format {
+                ArchiveFormat::TarXz => "xz",
+                ArchiveFormat::TarBz2 => "bzip2",
+                _ => "zstd",
+            });
+            cmd.arg("-c").stdin(Stdio::piped()).stdout(std::fs::File::create(out)?).stderr(Stdio::piped());
+            if format == ArchiveFormat::TarZst {
+                cmd.arg("-q");
+            }
+            let mut child = cmd.spawn()?;
+            let stdin = child.stdin.take().ok_or_else(|| io::Error::other("no pipe to the compressor"))?;
+            let written = write_tar(stdin, &base, &names, shared).map(drop);
+            if let Err(e) = written {
+                let _ = child.kill();
+                let output = child.wait_with_output()?;
+                // A compressor that gave up breaks the pipe: what it said is the reason
+                return Err(if engine::is_cancel(&e) { e } else { command_error(&output.stderr, &[]).unwrap_or(e) });
+            }
+            let output = child.wait_with_output()?;
+            if output.status.success() { Ok(()) } else { Err(command_error(&output.stderr, &[]).unwrap_or_else(|| io::Error::other("command failed"))) }
         }
         ArchiveFormat::SevenZ => {
             let mut cmd = Command::new(seven_zip());
-            cmd.current_dir(&base).arg("a").arg("-y").arg(out).args(&names);
-            run(cmd)
+            // -bsp1: percentages on stdout, which become bytes of the total
+            cmd.current_dir(&base).arg("a").arg("-y").arg("-bsp1").arg("-bso0").arg(out).args(&names);
+            run_with_percent(cmd, shared, 0, bytes)
         }
     };
     if result.is_err() {
@@ -248,11 +252,140 @@ pub fn compress(sources: &[PathBuf], out: &Path, format: ArchiveFormat) -> io::R
     result
 }
 
-fn write_zip(base: &Path, names: &[std::ffi::OsString], out: &Path) -> io::Result<()> {
+/// Passes reads or writes through to `inner`, adding the bytes to the job's progress. It waits
+/// while the job is paused and fails once it is cancelled.
+struct Counted<'a, T> {
+    inner: T,
+    shared: &'a Shared,
+}
+
+impl<R: Read> Read for Counted<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.shared.checkpoint()?;
+        let n = self.inner.read(buf)?;
+        self.shared.bytes_done.fetch_add(n as u64, Relaxed);
+        Ok(n)
+    }
+}
+
+/// Zip reads its index at the end first; those bytes count too, and the total is set right after.
+impl<S: io::Seek> io::Seek for Counted<'_, S> {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+fn write_tar<W: Write>(out: W, base: &Path, names: &[std::ffi::OsString], shared: &Shared) -> io::Result<W> {
+    fn add<W: Write>(builder: &mut tar::Builder<W>, path: &Path, name: &Path, shared: &Shared) -> io::Result<()> {
+        shared.checkpoint()?;
+        let meta = path.symlink_metadata()?;
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata_in_mode(&meta, tar::HeaderMode::Complete);
+        if meta.is_dir() {
+            builder.append_data(&mut header, name, io::empty())?;
+            for entry in std::fs::read_dir(path)? {
+                let entry = entry?;
+                add(builder, &entry.path(), &name.join(entry.file_name()), shared)?;
+            }
+        } else if meta.file_type().is_symlink() {
+            builder.append_link(&mut header, name, std::fs::read_link(path)?)?;
+        } else if meta.is_file() {
+            builder.append_data(&mut header, name, Counted { inner: std::fs::File::open(path)?, shared })?;
+            shared.files_done.fetch_add(1, Relaxed);
+        } else {
+            // Devices and pipes have no contents
+            builder.append_path_with_name(path, name)?;
+        }
+        Ok(())
+    }
+
+    let mut builder = tar::Builder::new(out);
+    builder.follow_symlinks(false);
+    for name in names {
+        add(&mut builder, &base.join(name), Path::new(name), shared)?;
+    }
+    builder.into_inner()
+}
+
+/// The last line a failed command printed, as the error to show.
+fn command_error(stderr: &[u8], stdout: &[u8]) -> Option<io::Error> {
+    let text = String::from_utf8_lossy(if stderr.is_empty() { stdout } else { stderr });
+    text.lines().rev().map(str::trim).find(|l| !l.is_empty()).map(|l| io::Error::other(l.to_owned()))
+}
+
+/// Runs `command`, reading the percentages it prints on stdout (as `7z -bsp1` does) as a share of
+/// `size` bytes on top of `base`. The program is stopped while the job is paused and killed once
+/// it is cancelled.
+fn run_with_percent(mut command: Command, shared: &Shared, base: u64, size: u64) -> io::Result<()> {
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let Some(mut stdout) = stdout else { return };
+            let (mut buf, mut number) = ([0u8; 512], None::<u64>);
+            while let Ok(n @ 1..) = stdout.read(&mut buf) {
+                for &b in &buf[..n] {
+                    match b {
+                        b'0'..=b'9' => number = Some(number.unwrap_or(0) * 10 + u64::from(b - b'0')),
+                        b'%' => {
+                            if let Some(pct) = number.filter(|p| *p <= 100) {
+                                shared.bytes_done.store(base + size / 100 * pct + size % 100 * pct / 100, Relaxed);
+                            }
+                            number = None;
+                        }
+                        _ => number = None,
+                    }
+                }
+            }
+        });
+        let errors = scope.spawn(|| {
+            let mut text = Vec::new();
+            if let Some(mut stderr) = stderr {
+                let _ = stderr.read_to_end(&mut text);
+            }
+            text
+        });
+        let status = wait_child(&mut child, shared)?;
+        let errors = errors.join().unwrap_or_default();
+        if status.success() {
+            Ok(())
+        } else {
+            Err(command_error(&errors, &[]).unwrap_or_else(|| io::Error::other("command failed")))
+        }
+    })
+}
+
+/// Waits for `child`, stopping it while the job is paused and killing it once the job is cancelled.
+fn wait_child(child: &mut Child, shared: &Shared) -> io::Result<ExitStatus> {
+    let pid = child.id() as libc::pid_t;
+    let mut stopped = false;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if shared.cancel.load(Relaxed) {
+            // SIGKILL ends a stopped process too
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(engine::cancelled());
+        }
+        let paused = shared.paused.load(Relaxed);
+        if paused != stopped {
+            // SAFETY: signals a child this function owns and has not reaped
+            unsafe { libc::kill(pid, if paused { libc::SIGSTOP } else { libc::SIGCONT }) };
+            stopped = paused;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn write_zip(base: &Path, names: &[std::ffi::OsString], out: &Path, shared: &Shared) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     use zip::write::SimpleFileOptions;
 
-    fn add(zip: &mut zip::ZipWriter<std::fs::File>, path: &Path, name: &str) -> io::Result<()> {
+    fn add(zip: &mut zip::ZipWriter<std::fs::File>, path: &Path, name: &str, shared: &Shared) -> io::Result<()> {
+        shared.checkpoint()?;
         let meta = path.symlink_metadata()?;
         let options = SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
@@ -262,56 +395,120 @@ fn write_zip(base: &Path, names: &[std::ffi::OsString], out: &Path) -> io::Resul
             zip.add_directory(format!("{name}/"), options).map_err(io::Error::other)?;
             for entry in std::fs::read_dir(path)? {
                 let entry = entry?;
-                add(zip, &entry.path(), &format!("{name}/{}", entry.file_name().to_string_lossy()))?;
+                add(zip, &entry.path(), &format!("{name}/{}", entry.file_name().to_string_lossy()), shared)?;
             }
         } else if meta.file_type().is_symlink() {
             zip.add_symlink(name, std::fs::read_link(path)?.to_string_lossy(), options).map_err(io::Error::other)?;
         } else {
             zip.start_file(name, options).map_err(io::Error::other)?;
-            io::copy(&mut std::fs::File::open(path)?, zip)?;
+            io::copy(&mut Counted { inner: std::fs::File::open(path)?, shared }, zip)?;
+            shared.files_done.fetch_add(1, Relaxed);
         }
         Ok(())
     }
 
     let mut zip = zip::ZipWriter::new(std::fs::File::create(out)?);
     for name in names {
-        add(&mut zip, &base.join(name), &name.to_string_lossy())?;
+        add(&mut zip, &base.join(name), &name.to_string_lossy(), shared)?;
     }
     zip.finish().map(|_| ()).map_err(io::Error::other)
 }
 
-/// Unpack `archive` into the existing folder `dest`.
-pub fn extract(archive: &Path, dest: &Path) -> io::Result<()> {
+/// Unpack `archive` into the existing folder `dest`. The archive's bytes are added to the job's
+/// progress as they are read; pausing and cancelling the job work through `shared` too.
+pub fn extract(archive: &Path, dest: &Path, shared: &Shared) -> io::Result<()> {
+    let base = shared.bytes_done.load(Relaxed);
+    let size = archive.metadata().map(|m| m.len()).unwrap_or(0);
+    let result = extract_counted(archive, dest, shared, base, size);
+    // The tools' own counts are close, not exact: the next archive starts where this one ends
+    shared.bytes_done.store(base + size, Relaxed);
+    result
+}
+
+fn extract_counted(archive: &Path, dest: &Path, shared: &Shared, base: u64, size: u64) -> io::Result<()> {
     let name = archive.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     let ends = |exts: &[&str]| exts.iter().any(|e| name.ends_with(e));
+    let open = || std::fs::File::open(archive).map(|inner| Counted { inner, shared });
     if ends(&[".zip", ".jar", ".apk"]) {
-        let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?).map_err(io::Error::other)?;
-        zip.extract(dest).map_err(io::Error::other)
+        let mut zip = zip::ZipArchive::new(open()?).map_err(io::Error::other)?;
+        zip.extract(dest).map_err(|e| match e {
+            zip::result::ZipError::Io(e) => e,
+            e => io::Error::other(e),
+        })
     } else if ends(&[".tar.gz", ".tgz"]) {
-        tar::Archive::new(flate2::read::GzDecoder::new(std::fs::File::open(archive)?)).unpack(dest)
+        tar::Archive::new(flate2::read::GzDecoder::new(open()?)).unpack(dest)
     } else if ends(&[".tar"]) {
-        tar::Archive::new(std::fs::File::open(archive)?).unpack(dest)
+        tar::Archive::new(open()?).unpack(dest)
     } else if ends(&[".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst", ".tzst"]) && have("tar") {
+        // Fed through Ski so the bytes can be counted; tar cannot tell the compression of a pipe
+        let flag = if ends(&[".tar.xz", ".txz"]) {
+            "--xz"
+        } else if ends(&[".tar.bz2", ".tbz2"]) {
+            "--bzip2"
+        } else {
+            "--zstd"
+        };
         let mut cmd = Command::new("tar");
-        cmd.arg("-xf").arg(archive).arg("-C").arg(dest);
-        run(cmd)
+        cmd.arg("-x").arg(flag).arg("-f").arg("-").arg("-C").arg(dest);
+        run_fed(cmd, archive, shared)
     } else if ends(&[".rar"]) {
-        extract_rar(archive, dest)
+        extract_rar(archive, dest, shared, base, size)
     } else if have("7z") || have("7za") {
         let mut cmd = Command::new(seven_zip());
         let mut out = std::ffi::OsString::from("-o");
         out.push(dest);
-        cmd.arg("x").arg("-y").arg(out).arg(archive);
-        run(cmd)
+        cmd.arg("x").arg("-y").arg("-bsp1").arg("-bso0").arg(out).arg(archive);
+        run_with_percent(cmd, shared, base, size)
     } else {
         Err(io::Error::other(tr("No tool installed to unpack this kind of archive (install 7z)")))
     }
 }
 
+/// Runs `command` with `archive` fed to its stdin, counting the bytes. A cancelled job kills it.
+fn run_fed(mut command: Command, archive: &Path, shared: &Shared) -> io::Result<()> {
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    let stderr = child.stderr.take();
+    let stdin = child.stdin.take();
+    std::thread::scope(|scope| {
+        let errors = scope.spawn(|| {
+            let mut text = Vec::new();
+            if let Some(mut stderr) = stderr {
+                let _ = stderr.read_to_end(&mut text);
+            }
+            text
+        });
+        let fed = match stdin {
+            Some(mut stdin) => std::fs::File::open(archive).and_then(|inner| io::copy(&mut Counted { inner, shared }, &mut stdin)),
+            None => Err(io::Error::other("no pipe to the program")),
+        };
+        if let Err(e) = &fed
+            && engine::is_cancel(e)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(engine::cancelled());
+        }
+        let status = child.wait()?;
+        let errors = errors.join().unwrap_or_default();
+        if !status.success() {
+            return Err(command_error(&errors, &[]).unwrap_or_else(|| io::Error::other("command failed")));
+        }
+        fed.map(drop)
+    })
+}
+
 /// Unpack a `.rar` archive. Tries `unrar` first for full RAR5 support, then `bsdtar` (libarchive,
 /// free software and bundled on NixOS), then `unar`, and finally `7z` when built with RAR support.
-fn extract_rar(archive: &Path, dest: &Path) -> io::Result<()> {
+fn extract_rar(archive: &Path, dest: &Path, shared: &Shared, base: u64, size: u64) -> io::Result<()> {
     let mut last_err = None;
+    let mut attempt = |cmd: Command| match run_with_percent(cmd, shared, base, size) {
+        Ok(()) => Some(Ok(())),
+        Err(e) if engine::is_cancel(&e) => Some(Err(e)),
+        Err(e) => {
+            last_err = Some(e);
+            None
+        }
+    };
     if have("unrar") {
         let mut target = dest.as_os_str().to_os_string();
         if !target.as_encoded_bytes().ends_with(b"/") {
@@ -319,46 +516,42 @@ fn extract_rar(archive: &Path, dest: &Path) -> io::Result<()> {
         }
         let mut cmd = Command::new("unrar");
         cmd.args(["x", "-o+", "-y", "-p-", "--"]).arg(archive).arg(target);
-        match run(cmd) {
-            Ok(()) => return Ok(()),
-            Err(e) => last_err = Some(e),
+        if let Some(done) = attempt(cmd) {
+            return done;
         }
     }
     if have("bsdtar") {
         let mut cmd = Command::new("bsdtar");
         cmd.arg("-xf").arg(archive).arg("-C").arg(dest);
-        match run(cmd) {
-            Ok(()) => return Ok(()),
-            Err(e) => last_err = Some(e),
+        if let Some(done) = attempt(cmd) {
+            return done;
         }
     }
     if have("unar") {
         let mut cmd = Command::new("unar");
         cmd.args(["-q", "-f", "-D", "-o"]).arg(dest).arg(archive);
-        match run(cmd) {
-            Ok(()) => return Ok(()),
-            Err(e) => last_err = Some(e),
+        if let Some(done) = attempt(cmd) {
+            return done;
         }
     }
     if seven_zip_supports_rar() {
         let mut cmd = Command::new(seven_zip());
         let mut out = std::ffi::OsString::from("-o");
         out.push(dest);
-        cmd.arg("x").arg("-y").arg(out).arg(archive);
-        match run(cmd) {
-            Ok(()) => return Ok(()),
-            Err(e) => last_err = Some(e),
+        cmd.arg("x").arg("-y").arg("-bsp1").arg("-bso0").arg(out).arg(archive);
+        if let Some(done) = attempt(cmd) {
+            return done;
         }
     }
     Err(last_err.unwrap_or_else(|| io::Error::other(tr("No tool installed to unpack RAR archives (install unrar, libarchive or unar)"))))
 }
 
 /// Extract into a fresh folder next to the archive (`<archive stem>`), returning that folder.
-pub fn extract_beside(archive: &Path) -> io::Result<PathBuf> {
+pub fn extract_beside(archive: &Path, shared: &Shared) -> io::Result<PathBuf> {
     let parent = archive.parent().ok_or_else(|| io::Error::other("no parent folder"))?;
     let dest = unique_path(parent, std::ffi::OsStr::new(&archive_stem(archive)), "extracted");
     std::fs::create_dir(&dest)?;
-    match extract(archive, &dest) {
+    match extract(archive, &dest, shared) {
         Ok(()) => Ok(dest),
         Err(e) => {
             let _ = std::fs::remove_dir_all(&dest);
@@ -403,7 +596,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let archive = root.join("sample.rar");
         std::fs::write(&archive, SAMPLE_RAR).unwrap();
-        let dest = extract_beside(&archive).unwrap();
+        let dest = extract_beside(&archive, &Default::default()).unwrap();
         assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "hello");
         assert_eq!(std::fs::read_to_string(dest.join("d/e/b.txt")).unwrap(), "world!!");
         std::fs::remove_dir_all(&root).unwrap();
@@ -439,8 +632,16 @@ pub(crate) mod tests {
         for fmt in ArchiveFormat::ALL {
             if !fmt.available() { println!("skip {:?}", fmt); continue; }
             let out = src.join(format!("pack{}", fmt.extension()));
-            compress(&srcs, &out, fmt).unwrap_or_else(|e| panic!("{fmt:?} compress: {e}"));
-            let dest = extract_beside(&out).unwrap_or_else(|e| panic!("{fmt:?} extract: {e}"));
+            let shared = engine::Shared::default();
+            compress(&srcs, &out, fmt, &shared).unwrap_or_else(|e| panic!("{fmt:?} compress: {e}"));
+            assert_eq!(shared.bytes_total.load(Relaxed), 10, "{fmt:?}");
+            if fmt != ArchiveFormat::SevenZ {
+                assert_eq!(shared.bytes_done.load(Relaxed), 10, "{fmt:?}");
+                assert_eq!(shared.files_done.load(Relaxed), 2, "{fmt:?}");
+            }
+            let shared = engine::Shared::default();
+            let dest = extract_beside(&out, &shared).unwrap_or_else(|e| panic!("{fmt:?} extract: {e}"));
+            assert_eq!(shared.bytes_done.load(Relaxed), out.metadata().unwrap().len(), "{fmt:?}");
             assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "hello", "{fmt:?}");
             assert_eq!(std::fs::read_to_string(dest.join("d/e/b.txt")).unwrap(), "world", "{fmt:?}");
             println!("ok {:?} -> {}", fmt, dest.display());

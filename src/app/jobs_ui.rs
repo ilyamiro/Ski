@@ -169,7 +169,7 @@ impl SkiApp {
                 let (files_done, files_total) = (s.files_done.load(Relaxed), s.files_total.load(Relaxed));
                 let current = s.current();
                 let status = if bytes_total > 0 {
-                    let mut text = trf("{} of {}", &[&format_bytes(bytes_done), &format_bytes(bytes_total)]);
+                    let mut text = trf("{} of {}", &[&format_bytes(bytes_done.min(bytes_total)), &format_bytes(bytes_total)]);
                     if job.speed > 1.0 {
                         text.push_str(&format!(" · {}", trf("{}/s", &[&format_bytes(job.speed as u64)])));
                     }

@@ -1483,17 +1483,27 @@ impl SkiApp {
                 let title = trf("Extracting {}…", &[&label]);
                 self.engine.spawn(JobKind::Extract, title, detail, move |w| {
                     w.shared.files_total.store(items.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    w.shared.bytes_total.store(items.iter().filter_map(|p| p.metadata().ok()).map(|m| m.len()).sum(), std::sync::atomic::Ordering::Relaxed);
                     let mut failures = Vec::new();
                     for item in &items {
                         if w.shared.checkpoint().is_err() {
                             break;
                         }
-                        if let Err(err) = ops::extract(item, &dest) {
+                        if let Err(err) = ops::extract(item, &dest, &w.shared) {
+                            if engine::is_cancel(&err) {
+                                break;
+                            }
                             failures.push(format!("{}: {err}", item.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
                         }
                         w.shared.files_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    if failures.is_empty() { Outcome::done(trf("Extracted {} to “{}”", &[&label, &target])) } else { Outcome::failed(failures.join(" · ")) }
+                    if w.shared.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        Outcome::done(tr("Cancelled").to_owned())
+                    } else if failures.is_empty() {
+                        Outcome::done(trf("Extracted {} to “{}”", &[&label, &target]))
+                    } else {
+                        Outcome::failed(failures.join(" · "))
+                    }
                 });
             }
             TransferOp::Copy | TransferOp::Move => {
@@ -1519,14 +1529,16 @@ impl SkiApp {
         self.engine.spawn(JobKind::Extract, title, String::new(), move |w| {
             use std::sync::atomic::Ordering::Relaxed;
             w.shared.files_total.store(archives.len() as u64, Relaxed);
+            w.shared.bytes_total.store(archives.iter().filter_map(|p| p.metadata().ok()).map(|m| m.len()).sum(), Relaxed);
             let mut failures = Vec::new();
             let mut made = Vec::new();
             for archive in &archives {
                 if w.shared.checkpoint().is_err() {
                     break;
                 }
-                match ops::extract_beside(archive) {
+                match ops::extract_beside(archive, &w.shared) {
                     Ok(dir) => made.push(dir),
+                    Err(err) if engine::is_cancel(&err) => break,
                     Err(err) => failures.push(format!("{}: {err}", archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
                 }
                 w.shared.files_done.fetch_add(1, Relaxed);
@@ -1536,7 +1548,9 @@ impl SkiApp {
             } else {
                 Effect::Record(UndoEntry::new(trf("Extraction of {}", &[&label]), made.iter().cloned().map(Edit::Trash).collect()))
             };
-            if failures.is_empty() {
+            if w.shared.cancel.load(Relaxed) {
+                Outcome::done(tr("Cancelled").to_owned()).with(effect)
+            } else if failures.is_empty() {
                 let folder = made.last().and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
                 Outcome::done(if archives.len() == 1 { trf("Extracted to “{}”", &[&folder]) } else { trf("Extracted {}", &[&label]) }).with(effect)
             } else {
@@ -6244,8 +6258,9 @@ impl SkiApp {
             let (sources, format) = (sources.clone(), *format);
             let shown = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let title = trf("Compressing into {}", &[&shown]);
-            self.engine.spawn(JobKind::Compress, title, String::new(), move |_| match ops::compress(&sources, &out, format) {
+            self.engine.spawn(JobKind::Compress, title, String::new(), move |w| match ops::compress(&sources, &out, format, &w.shared) {
                 Ok(()) => Outcome::done(trf("Created “{}”", &[&shown])).with(Effect::Record(UndoEntry::new(trf("Compression into {}", &[&shown]), vec![Edit::Trash(out)]))),
+                Err(err) if engine::is_cancel(&err) => Outcome::done(tr("Cancelled").to_owned()),
                 Err(err) => Outcome::failed(err.to_string()),
             });
             close = true;
