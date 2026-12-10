@@ -393,6 +393,26 @@ pub fn save_overrides(map: &HashMap<PathBuf, String>) {
     }
 }
 
+/// The application a folder was last opened with from "Open with", listed first next time.
+fn last_folder_app_file() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("ski").join("open_with_folder"))
+}
+
+pub fn last_folder_app() -> Option<String> {
+    last_folder_app_file()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn save_last_folder_app(id: &str) {
+    let Some(file) = last_folder_app_file() else { return };
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(file, id);
+}
+
 /// Kinds of files the user picks one default application for.
 pub struct Category {
     pub label: &'static str,

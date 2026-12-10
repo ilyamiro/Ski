@@ -6273,10 +6273,11 @@ impl SkiApp {
         let mime = if is_dir { apps::FOLDER_MIME.to_owned() } else { apps::mime_of(&path) };
         let mut installed: Vec<AppEntry> = self.installed_apps().to_vec();
         // Ski opens folders itself, and the system default for folders is a file manager (often Ski):
-        // a folder lists the other programs that take one, such as code editors, with none preselected
+        // a folder lists the other programs that take one, such as code editors, with the last one
+        // picked for a folder first and preselected
         let current = if is_dir {
             installed.retain(|a| a.id != apps::OWN_DESKTOP_ID);
-            None
+            apps::last_folder_app()
         } else {
             self.open_overrides.get(&path).cloned().or_else(|| apps::default_for(&mime))
         };
@@ -6331,7 +6332,7 @@ impl SkiApp {
         let needle = query.trim().to_lowercase();
         let matches = |i: &usize| needle.is_empty() || listed[*i].name.to_lowercase().contains(&needle);
         let sections: [(&str, Vec<usize>); 3] = [
-            (tr("Default"), default.iter().copied().filter(matches).collect()),
+            (if is_dir { tr("Last used") } else { tr("Default") }, default.iter().copied().filter(matches).collect()),
             (tr("Recommended"), recommended.iter().copied().filter(matches).collect()),
             (tr("Other applications"), others.iter().copied().filter(matches).collect()),
         ];
@@ -6402,7 +6403,9 @@ impl SkiApp {
             && let Some(app) = selected.and_then(|i| listed.get(i)) {
                 match apps::launch(app, path) {
                     Ok(()) => {
-                        if !is_dir {
+                        if is_dir {
+                            apps::save_last_folder_app(&app.id);
+                        } else {
                             recent::record(path);
                         }
                         if *for_file {
