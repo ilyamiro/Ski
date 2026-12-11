@@ -836,5 +836,8 @@
   "Locked “{}”": "« {} » verrouillé",
   "Could not lock “{}”: {}": "Impossible de verrouiller « {} » : {}",
   "The drive is locked": "Le disque est verrouillé",
-  "It holds no filesystem that can be mounted": "Il ne contient aucun système de fichiers montable"
+  "It holds no filesystem that can be mounted": "Il ne contient aucun système de fichiers montable",
+  "Run": "Exécuter",
+  "Run “{}”?": "Exécuter « {} » ?",
+  "This file is an executable script. Run it as a program, or open it to see what it does.": "Ce fichier est un script exécutable. Exécutez-le comme un programme ou ouvrez-le pour voir ce qu’il fait."
 }

@@ -836,5 +836,8 @@
   "Locked “{}”": "«{}» заблоковано",
   "Could not lock “{}”: {}": "Не вдалося заблокувати «{}»: {}",
   "The drive is locked": "Диск заблоковано",
-  "It holds no filesystem that can be mounted": "На ньому немає файлової системи, яку можна змонтувати"
+  "It holds no filesystem that can be mounted": "На ньому немає файлової системи, яку можна змонтувати",
+  "Run": "Запустити",
+  "Run “{}”?": "Запустити «{}»?",
+  "This file is an executable script. Run it as a program, or open it to see what it does.": "Цей файл — виконуваний скрипт. Запустіть його як програму або відкрийте, щоб побачити, що він робить."
 }

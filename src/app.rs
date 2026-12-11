@@ -434,6 +434,8 @@ pub(crate) enum Dialog {
     Rename { path: PathBuf, name: String, error: Option<String>, first_frame: bool },
     Confirm { title: String, body: String, confirm: String, action: ConfirmAction },
     Alert { title: String, body: String },
+    /// An executable script was opened: run it, or open it as text.
+    RunScript { path: PathBuf },
     Properties { props: Box<Properties>, scan: Option<FolderScan>, tab: usize },
     OpenWith {
         path: PathBuf,
@@ -1300,17 +1302,20 @@ impl SkiApp {
             self.extract_beside(vec![path.to_path_buf()]);
             return;
         }
-        if is_runnable_appimage(path) {
-            let started = std::process::Command::new(path)
-                .current_dir(path.parent().unwrap_or(Path::new("/")))
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
-            if let Err(err) = started {
-                self.set_toast(trf("Failed to open file: {}", &[&err]));
+        // Programs are run here, as Nautilus and Dolphin do: xdg-open only looks for an app to show
+        // a file in, and with none set for programs it hands them to the web browser
+        match apps::program_kind(path) {
+            Some(apps::Program::Binary) => {
+                if let Err(err) = apps::run_program(path) {
+                    self.set_toast(trf("Failed to open file: {}", &[&err]));
+                }
+                return;
             }
-            return;
+            Some(apps::Program::Script) => {
+                self.dialog = Some(Dialog::RunScript { path: path.to_path_buf() });
+                return;
+            }
+            None => {}
         }
         if let Err(err) = open::that_detached(path) {
             self.set_toast(trf("Failed to open file: {}", &[&err]));
@@ -5543,7 +5548,7 @@ impl SkiApp {
             Dialog::BatchRename { .. } => 560.0,
             Dialog::QuickLook { .. } => 720.0,
             Dialog::Plugin(id) => self.plugins.window_width(id),
-            Dialog::Confirm { .. } | Dialog::Alert { .. } => 400.0,
+            Dialog::Confirm { .. } | Dialog::Alert { .. } | Dialog::RunScript { .. } => 400.0,
             Dialog::Connect { .. } => 480.0,
             Dialog::Login { .. } | Dialog::NetQuestion { .. } => 420.0,
             _ => 440.0,
@@ -5572,6 +5577,7 @@ impl SkiApp {
                             Dialog::Rename { .. } => self.rename_dialog_contents(ui, &mut dialog),
                             Dialog::Confirm { .. } => self.confirm_dialog_contents(ui, &mut dialog),
                             Dialog::Alert { .. } => self.alert_dialog_contents(ui, &mut dialog),
+                            Dialog::RunScript { .. } => self.run_script_contents(ui, &mut dialog),
                             Dialog::Properties { .. } => self.properties_contents(ui, &mut dialog),
                             Dialog::OpenWith { .. } => self.open_with_contents(ui, &mut dialog),
                             Dialog::BatchRename { .. } => self.batch_rename_contents(ui, &mut dialog),
@@ -5761,6 +5767,49 @@ impl SkiApp {
             self.clipboard = None;
         }
         close
+    }
+
+    /// Dolphin's question for an executable script: run it, or open it to read.
+    fn run_script_contents(&mut self, ui: &mut egui::Ui, dialog: &mut Dialog) -> bool {
+        let Dialog::RunScript { path } = dialog else { return false };
+        let theme = self.theme;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut close = material::dialog_header(ui, &trf("Run “{}”?", &[&name]), None, &theme, "run_script_close");
+        ui.label(egui::RichText::new(tr("This file is an executable script. Run it as a program, or open it to see what it does.")).size(material::FONT_BODY).color(theme.subtext0));
+
+        let footer = material::dialog_footer(ui, &theme, FooterSpec { extra: Some(tr("Open")), ..FooterSpec::new("run_script", icons::PLAY, tr("Run")) });
+        close |= footer.cancel;
+        if footer.primary {
+            if let Err(err) = apps::run_program(path) {
+                self.set_toast(trf("Failed to open file: {}", &[&err]));
+            }
+            close = true;
+        } else if footer.extra {
+            let path = path.clone();
+            self.open_script_as_text(&path);
+            // The Open with dialog, when it asks for the app, takes this one's place
+            close = self.dialog.is_none();
+        }
+        close
+    }
+
+    /// Open a script in the app set for its type, else in the one for plain text (a script is
+    /// text, but the MIME database no longer says so for every kind); with neither, ask which.
+    fn open_script_as_text(&mut self, path: &Path) {
+        let installed = self.installed_apps();
+        let mime = apps::mime_of(path);
+        let app = [mime.as_str(), "text/plain"]
+            .into_iter()
+            .filter_map(apps::default_for)
+            .find_map(|id| installed.iter().find(|a| a.id == id).cloned());
+        match app {
+            Some(app) => {
+                if let Err(err) = apps::launch(&app, path) {
+                    self.set_toast(trf("Failed to start {}: {}", &[&app.name, &err]));
+                }
+            }
+            None => self.open_open_with(path.to_path_buf()),
+        }
     }
 
     fn open_batch_rename(&mut self, paths: Vec<PathBuf>) {
@@ -7642,11 +7691,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&work);
     }
 
-}
-
-/// An `.AppImage` that has the executable bit: opening it runs it, like a double click elsewhere.
-fn is_runnable_appimage(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("appimage"))
-        && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }

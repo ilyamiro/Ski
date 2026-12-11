@@ -836,5 +836,8 @@
   "Locked “{}”": "已锁定“{}”",
   "Could not lock “{}”: {}": "无法锁定“{}”：{}",
   "The drive is locked": "驱动器已锁定",
-  "It holds no filesystem that can be mounted": "其中没有可挂载的文件系统"
+  "It holds no filesystem that can be mounted": "其中没有可挂载的文件系统",
+  "Run": "运行",
+  "Run “{}”?": "运行“{}”？",
+  "This file is an executable script. Run it as a program, or open it to see what it does.": "此文件是可执行脚本。可以将其作为程序运行，或打开它查看其内容。"
 }

@@ -836,5 +836,8 @@
   "Locked “{}”": "Đã khóa “{}”",
   "Could not lock “{}”: {}": "Không thể khóa “{}”: {}",
   "The drive is locked": "Ổ đĩa đang bị khóa",
-  "It holds no filesystem that can be mounted": "Không có hệ thống tệp nào để gắn kết"
+  "It holds no filesystem that can be mounted": "Không có hệ thống tệp nào để gắn kết",
+  "Run": "Chạy",
+  "Run “{}”?": "Chạy “{}”?",
+  "This file is an executable script. Run it as a program, or open it to see what it does.": "Tệp này là một tập lệnh thực thi. Hãy chạy nó như một chương trình, hoặc mở nó để xem nó làm gì."
 }

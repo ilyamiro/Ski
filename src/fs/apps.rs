@@ -371,6 +371,49 @@ pub fn launch(app: &AppEntry, file: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A file that opening runs instead of handing to an app.
+#[derive(Debug, PartialEq)]
+pub enum Program {
+    /// A compiled program (AppImages included): runs straight away, as in Nautilus.
+    Binary,
+    /// A `#!` script: Dolphin asks whether to run it or open it as text.
+    Script,
+}
+
+/// Whether `path` is a program to run. Like Nautilus and Dolphin this takes the execute bit and
+/// what the file holds: FAT, NTFS and network shares mark every file executable, so a photo with
+/// the bit set is still a photo.
+pub fn program_kind(path: &Path) -> Option<Program> {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return None;
+    }
+    let mut head = Vec::with_capacity(4);
+    std::fs::File::open(path).ok()?.take(4).read_to_end(&mut head).ok()?;
+    match head.as_slice() {
+        [0x7f, b'E', b'L', b'F'] => Some(Program::Binary),
+        [b'#', b'!', ..] => Some(Program::Script),
+        _ => None,
+    }
+}
+
+/// Start a program the way file managers do: in its own folder, detached from Ski.
+pub fn run_program(path: &Path) -> std::io::Result<()> {
+    let mut child = Command::new(path)
+        .current_dir(path.parent().unwrap_or(Path::new("/")))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 /// Per-file "always open with" choices: file path -> desktop entry id.
 fn overrides_file() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("ski").join("open_with.json"))
@@ -703,4 +746,34 @@ pub fn path_is_mime(path: &Path, pattern: &str) -> bool {
             None => chain.contains(&wanted),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn program_kind_reads_the_execute_bit_and_the_content() {
+        let dir = std::env::temp_dir().join(format!("ski-program-kind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, content: &[u8], mode: u32| {
+            let path = dir.join(name);
+            std::fs::write(&path, content).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        assert_eq!(program_kind(&file("tool", b"\x7fELF\x02\x01\x01", 0o755)), Some(Program::Binary));
+        assert_eq!(program_kind(&file("Game.AppImage", b"\x7fELF\x02\x01\x01", 0o700)), Some(Program::Binary));
+        assert_eq!(program_kind(&file("build.sh", b"#!/bin/sh\necho hi\n", 0o755)), Some(Program::Script));
+        // No execute bit: a document, whatever it holds
+        assert_eq!(program_kind(&file("copied", b"\x7fELF\x02\x01\x01", 0o644)), None);
+        assert_eq!(program_kind(&file("notes.sh", b"#!/bin/sh\n", 0o644)), None);
+        // Execute bit from a FAT or NTFS drive on a photo, a text file, an empty file
+        assert_eq!(program_kind(&file("photo.png", b"\x89PNG\r\n\x1a\n", 0o777)), None);
+        assert_eq!(program_kind(&file("readme", b"hello", 0o777)), None);
+        assert_eq!(program_kind(&file("empty", b"", 0o777)), None);
+        assert_eq!(program_kind(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

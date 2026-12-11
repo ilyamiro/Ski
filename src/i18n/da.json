@@ -836,5 +836,8 @@
   "Locked “{}”": "“{}” er låst",
   "Could not lock “{}”: {}": "Kunne ikke låse “{}”: {}",
   "The drive is locked": "Drevet er låst",
-  "It holds no filesystem that can be mounted": "Det indeholder intet filsystem, der kan monteres"
+  "It holds no filesystem that can be mounted": "Det indeholder intet filsystem, der kan monteres",
+  "Run": "Kør",
+  "Run “{}”?": "Kør “{}”?",
+  "This file is an executable script. Run it as a program, or open it to see what it does.": "Denne fil er et kørbart script. Kør det som et program, eller åbn det for at se, hvad det gør."
 }

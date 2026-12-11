@@ -836,5 +836,8 @@
   "Locked “{}”": "„{}“ gesperrt",
   "Could not lock “{}”: {}": "„{}“ konnte nicht gesperrt werden: {}",
   "The drive is locked": "Das Laufwerk ist gesperrt",
-  "It holds no filesystem that can be mounted": "Es enthält kein Dateisystem, das eingehängt werden kann"
+  "It holds no filesystem that can be mounted": "Es enthält kein Dateisystem, das eingehängt werden kann",
+  "Run": "Ausführen",
+  "Run “{}”?": "„{}“ ausführen?",
+  "This file is an executable script. Run it as a program, or open it to see what it does.": "Diese Datei ist ein ausführbares Skript. Führe es als Programm aus oder öffne es, um zu sehen, was es tut."
 }

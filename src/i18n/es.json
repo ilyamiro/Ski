@@ -836,5 +836,8 @@
   "Locked “{}”": "«{}» bloqueada",
   "Could not lock “{}”: {}": "No se pudo bloquear «{}»: {}",
   "The drive is locked": "La unidad está bloqueada",
-  "It holds no filesystem that can be mounted": "No contiene ningún sistema de archivos que se pueda montar"
+  "It holds no filesystem that can be mounted": "No contiene ningún sistema de archivos que se pueda montar",
+  "Run": "Ejecutar",
+  "Run “{}”?": "¿Ejecutar «{}»?",
+  "This file is an executable script. Run it as a program, or open it to see what it does.": "Este archivo es un script ejecutable. Ejecútalo como programa o ábrelo para ver qué hace."
 }
