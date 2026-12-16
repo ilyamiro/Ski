@@ -7066,9 +7066,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&work);
     }
 
+    /// Held by the test that moves the data folder and by those that need it to stay where it is.
+    static DATA_HOME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The trash's own menus are left alone, but the sidebar's are customized while a tab is in it.
     #[test]
     fn sidebar_menus_are_customized_from_the_trash() {
+        let _data_home = DATA_HOME.lock().unwrap_or_else(|e| e.into_inner());
         use crate::settings::{MenuConfig, MenuKey as K};
         let Some(trash_dir) = trash::files_dir() else { return };
         let mut settings = Settings::default();
@@ -7183,6 +7187,7 @@ mod tests {
     /// Drives rename, trash, undo and permanent delete through the app, in a sandboxed data folder.
     #[test]
     fn rename_trash_restore_delete() {
+        let _data_home = DATA_HOME.lock().unwrap_or_else(|e| e.into_inner());
         let base = std::env::temp_dir().join(format!("ski_app_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let work = base.join("work");
