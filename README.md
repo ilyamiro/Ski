@@ -34,4 +34,4 @@ Found a bug? Open an [issue](https://github.com/ilyamiro/Ski/issues) with your d
 
 ## License
 
-[MIT](LICENSE). The bundled fonts keep their own licenses: Adwaita Sans (SIL OFL) and Symbols Nerd Font Mono (MIT).
+[MIT](LICENSE). The bundled fonts keep their own licenses: Adwaita Sans (SIL OFL) and Symbols Nerd Font Mono (MIT). The names and categories of its glyphs come from Material Design Icons (Apache 2.0).

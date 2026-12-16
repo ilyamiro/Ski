@@ -1,28 +1,57 @@
 //! A card for choosing a folder's icon from the glyphs of the bundled icon font, opened over
 //! Properties or the main window like the theme editor is over Settings.
 use super::*;
-use crate::ui::icon_style;
+use crate::ui::icon_style::{self, Glyph};
 
 const CELL: f32 = 48.0;
 const CARD_WIDTH: f32 = 480.0;
-const CARD_HEIGHT: f32 = 520.0;
+const CARD_HEIGHT: f32 = 640.0;
+/// The categories are left out of a card lower than this, which needs the room for glyphs.
+const CATEGORIES_MIN_HEIGHT: f32 = 500.0;
 const CARD_MARGIN: f32 = 18.0;
 /// Above the title row, which is as tall as the close button: the title's own text then sits
 /// `CARD_MARGIN` from the top, as far as it does from the left.
 const TOP_MARGIN: f32 = 12.0;
 const TITLE_ROW: f32 = material::CLOSE_BUTTON;
 
+/// The kinds of glyphs that suit folders, each with the font's categories it takes in.
+fn glyph_categories() -> [(&'static str, &'static [&'static str]); 15] {
+    [
+        (tr("People"), &["account / user", "people / family"]),
+        (tr("House"), &["home automation"]),
+        (tr("Music"), &["music", "audio"]),
+        (tr("Pictures"), &["photography", "drawing / art"]),
+        (tr("Videos"), &["video / movie"]),
+        (tr("Games"), &["gaming / rpg"]),
+        (tr("Code"), &["developer / languages", "database"]),
+        (tr("Money"), &["banking", "currency", "shopping"]),
+        (tr("Food"), &["food / drink"]),
+        (tr("Travel"), &["places", "navigation", "transportation + flying", "transportation + other", "transportation + road", "transportation + water"]),
+        (tr("Nature"), &["nature", "animal", "agriculture", "weather"]),
+        (tr("Sport"), &["sport"]),
+        (tr("Science"), &["science", "math"]),
+        (tr("Health"), &["medical / hospital", "health / beauty"]),
+        (tr("Brands"), &["brand / logo", "social media"]),
+    ]
+}
+
 /// The folder being given a glyph, and the glyph picked so far.
 pub(crate) struct GlyphPicker {
     pub folder: PathBuf,
     pub chosen: Option<char>,
+    query: String,
+    /// The index in `glyph_categories` of the one shown, if not all.
+    category: Option<usize>,
+    /// The glyphs `query` finds in the category.
+    found: Vec<&'static Glyph>,
+    first_frame: bool,
 }
 
 #[allow(deprecated)] // a stable id keeps the grid scrolled where it was
 impl SkiApp {
     pub(super) fn open_glyph_picker(&mut self, folder: PathBuf) {
         let chosen = crate::fs::places::folder_glyph(&folder);
-        self.glyph_picker = Some(GlyphPicker { folder, chosen });
+        self.glyph_picker = Some(GlyphPicker { folder, chosen, query: String::new(), category: None, found: icon_style::find_glyphs("", &[]), first_frame: true });
     }
 
     /// Set (or with `None` remove) the glyph of a folder; an image set before it goes.
@@ -50,7 +79,6 @@ impl SkiApp {
         let accent = crate::fs::places::folder_color(&picker.folder)
             .map(|[r, g, b]| egui::Color32::from_rgb(r, g, b))
             .unwrap_or(theme.mauve);
-        let glyphs = icon_style::all_glyphs();
         let (mut confirmed, mut cancelled, mut reset) = (false, false, false);
 
         // Dims what is behind the card; a click on it closes the card
@@ -90,17 +118,58 @@ impl SkiApp {
                             material::filled_icon_button(ui, "gp_close", icons::CLOSE, &theme, material::CLOSE_BUTTON, tr("Close"), None).clicked()
                         }).inner;
 
+                        let search = material::input_frame(&theme).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                material::input_icon(ui, icons::SEARCH, material::ICON_SM, theme.subtext1);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut picker.query)
+                                        .frame(egui::Frame::NONE)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text(tr("Search glyphs"))
+                                        .font(egui::FontId::proportional(material::FONT_BODY)),
+                                )
+                            }).inner
+                        }).inner;
+                        if std::mem::take(&mut picker.first_frame) {
+                            search.request_focus();
+                        }
+                        let mut searched = search.changed();
+                        let categories = glyph_categories();
+                        if height >= CATEGORIES_MIN_HEIGHT {
+                            // The rows keep 8 from the sides of the room they get; here they line up with the field
+                            let room = ui.available_rect_before_wrap().expand2(egui::vec2(8.0, 0.0));
+                            let clicked = ui.scope_builder(egui::UiBuilder::new().max_rect(room), |ui| {
+                                material::chip_rows(ui, "gp_category", &categories.map(|(label, _)| label), |i| picker.category == Some(i), &theme)
+                            }).inner;
+                            if clicked.is_some() {
+                                picker.category = if picker.category == clicked { None } else { clicked };
+                                searched = true;
+                            }
+                        }
+                        if searched {
+                            picker.found = icon_style::find_glyphs(&picker.query, picker.category.map_or(&[], |i| categories[i].1));
+                        }
+                        let glyphs = &picker.found;
+                        if glyphs.is_empty() {
+                            material::hint_label(ui, tr("No matching glyphs"), &theme);
+                        }
+
                         // The grid fills what the buttons below leave
-                        let grid_h = inner.y - TITLE_ROW - material::BUTTON_HEIGHT - 2.0 * 8.0;
+                        let grid_h = origin.y + inner.y - material::BUTTON_HEIGHT - 8.0 - ui.cursor().top();
                         let per_row = ((inner.x / CELL).floor() as usize).max(1);
                         let rows = glyphs.len().div_ceil(per_row);
                         let pad = (inner.x - per_row as f32 * CELL) / 2.0;
                         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-                        egui::ScrollArea::vertical().max_height(grid_h).min_scrolled_height(grid_h).auto_shrink([false, false]).id_salt("gp_scroll").show_rows(ui, CELL, rows, |ui, range| {
+                        let mut scroll = egui::ScrollArea::vertical().max_height(grid_h).min_scrolled_height(grid_h).auto_shrink([false, false]).id_salt("gp_scroll");
+                        if searched {
+                            // The best matches are at the top
+                            scroll = scroll.vertical_scroll_offset(0.0);
+                        }
+                        scroll.show_rows(ui, CELL, rows, |ui, range| {
                             for row in range {
                                 ui.horizontal(|ui| {
                                     ui.add_space(pad);
-                                    for &c in glyphs.iter().skip(row * per_row).take(per_row) {
+                                    for &&Glyph { char: c, name, .. } in glyphs.iter().skip(row * per_row).take(per_row) {
                                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(CELL, CELL), egui::Sense::click());
                                         let selected = picker.chosen == Some(c);
                                         if selected || resp.hovered() {
@@ -109,6 +178,7 @@ impl SkiApp {
                                         }
                                         let color = if selected { accent } else { theme.text };
                                         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, c, icons::font(22.0), color);
+                                        let resp = resp.on_hover_text(name);
                                         if resp.double_clicked() {
                                             picker.chosen = Some(c);
                                             confirmed = true;
@@ -147,6 +217,20 @@ impl SkiApp {
             self.apply_folder_glyph(&picker.folder, Some(c));
         } else if !cancelled {
             self.glyph_picker = Some(picker);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_glyph_category_has_glyphs() {
+        for (label, tags) in glyph_categories() {
+            for tag in tags {
+                assert!(!icon_style::find_glyphs("", &[tag]).is_empty(), "{label}: {tag}");
+            }
         }
     }
 }

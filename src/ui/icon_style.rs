@@ -713,16 +713,62 @@ fn nerd_font() -> Option<&'static ab_glyph::FontRef<'static>> {
     FONT.get_or_init(|| ab_glyph::FontRef::try_from_slice(icons::FONT_DATA).ok()).as_ref()
 }
 
-/// Every glyph of the Material Design set in the icon font, for choosing one.
-pub fn all_glyphs() -> &'static [char] {
-    use ab_glyph::Font;
-    static ALL: OnceLock<Vec<char>> = OnceLock::new();
+/// A glyph of the Material Design set in the icon font, and what it can be found by.
+pub struct Glyph {
+    pub char: char,
+    pub name: &'static str,
+    /// Other names for it, separated by commas.
+    aliases: &'static str,
+    /// The categories it is in, separated by commas.
+    tags: &'static str,
+}
+
+/// Every glyph of the Material Design set, in the font's order. The table is the metadata of the
+/// `@mdi/svg` 7.4.47 package, cut down to the glyphs in the font and under the font's names.
+fn all_glyphs() -> &'static [Glyph] {
+    static ALL: OnceLock<Vec<Glyph>> = OnceLock::new();
     ALL.get_or_init(|| {
-        let Some(font) = nerd_font() else { return Vec::new() };
-        let mut all: Vec<char> = font.codepoint_ids().map(|(_, c)| c).filter(|c| ('\u{f0001}'..='\u{f1af0}').contains(c)).collect();
-        all.sort_unstable();
-        all
+        let glyph = |line: &'static str| {
+            let mut fields = line.split('\t');
+            let char = char::from_u32(u32::from_str_radix(fields.next()?, 16).ok()?)?;
+            Some(Glyph { char, name: fields.next()?, aliases: fields.next()?, tags: fields.next()? })
+        };
+        include_str!("../../assets/fonts/glyphs.tsv").lines().filter_map(glyph).collect()
     })
+}
+
+/// The glyphs in any of the categories `tags` (every glyph when there are none) that every word of
+/// `query` fits, the closest first: by name, then by another name, then by category.
+pub fn find_glyphs(query: &str, tags: &[&str]) -> Vec<&'static Glyph> {
+    fn words(s: &str) -> impl Iterator<Item = &str> {
+        s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
+    }
+    let closeness = |g: &Glyph, word: &str| {
+        let whole = |s| words(s).any(|w| w == word);
+        let start = |s| words(s).any(|w| w.starts_with(word));
+        // Inside a word comes last, so "cat" is not buried under "application"
+        [whole(g.name), start(g.name), whole(g.aliases), start(g.aliases), start(g.tags), g.name.contains(word) || g.aliases.contains(word)]
+            .iter()
+            .position(|fits| *fits)
+    };
+    let query = query.to_lowercase();
+    let rank = |g: &Glyph| {
+        words(&query).try_fold(0, |worst, word| {
+            // "documents" also finds what "document" does, after its own matches
+            let singular = || word.strip_suffix('s').filter(|w| w.len() > 2).and_then(|w| closeness(g, w)).map(|c| c + 10);
+            Some(worst.max(closeness(g, word).or_else(singular)?))
+        })
+    };
+    let mut found: Vec<(usize, &Glyph)> = all_glyphs()
+        .iter()
+        .filter(|g| tags.is_empty() || g.tags.split(',').any(|t| tags.contains(&t)))
+        .filter_map(|g| Some((rank(g)?, g)))
+        .collect();
+    if !query.trim().is_empty() || !tags.is_empty() {
+        // The plain glyph before its variants: "music" before "music box outline"
+        found.sort_by_key(|(rank, g)| (*rank, words(g.name).count()));
+    }
+    found.into_iter().map(|(_, g)| g).collect()
 }
 
 /// How much of each cell of a `side`×`side` canvas the glyph covers, drawn `scale` times the canvas
@@ -1598,6 +1644,40 @@ mod tests {
             assert_eq!(current(), style);
         }
         set(IconStyle::default());
+    }
+
+    #[test]
+    fn glyph_table_matches_the_font() {
+        use ab_glyph::Font;
+        let mut font: Vec<char> = nerd_font().unwrap().codepoint_ids().map(|(_, c)| c).filter(|c| ('\u{f0001}'..='\u{f1af0}').contains(c)).collect();
+        font.sort_unstable();
+        assert_eq!(all_glyphs().iter().map(|g| g.char).collect::<Vec<_>>(), font);
+    }
+
+    #[test]
+    fn glyphs_are_found_by_name_synonym_and_category() {
+        let find = |query: &str, tags: &[&str]| find_glyphs(query, tags).into_iter().map(|g| g.name).collect::<Vec<_>>();
+        assert_eq!(find(" ", &[]).len(), all_glyphs().len());
+
+        // Whole words, then starts of words, then the rest; the plain glyph before its variants
+        assert_eq!(find("cat", &[])[0], "cat");
+        assert_eq!(find("Music", &[])[0], "music");
+        let book = find("book", &[]);
+        let first = |part: &str| book.iter().position(|n| n.starts_with(part)).unwrap();
+        assert!(first("book ") < first("bookmark") && first("bookmark") < first("facebook"));
+
+        // Other names, categories and plurals
+        assert!(find("work", &[]).contains(&"briefcase"));
+        assert!(find("photo", &[]).contains(&"camera"));
+        assert!(find("documents", &[]).contains(&"file document"));
+
+        // Every word has to fit, in any order, and inside the category
+        let locks = find("open lock", &[]);
+        assert!(locks.contains(&"lock open") && !locks.contains(&"lock"));
+        assert!(find("folder qqq", &[]).is_empty());
+        let weather = find("", &["weather"]);
+        assert!(weather.contains(&"weather sunny") && !weather.contains(&"cat"));
+        assert!(find("cat", &["weather"]).is_empty());
     }
 
     #[test]
