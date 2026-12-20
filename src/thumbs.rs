@@ -606,11 +606,10 @@ impl Thumbnails {
 
     /// Note a file added or changed on disk in the open folder: its stamp is updated right away,
     /// and it is queued now only if it is in the current viewport window (otherwise on scroll).
-    pub fn refresh(&mut self, path: &Path) {
+    pub fn refresh(&mut self, path: &Path, stamp: Stamp) {
         if !has_preview(path) || !crate::fs::network::previews_allowed(path) {
             return;
         }
-        let stamp = stamp_of(path);
         let owned = path.to_path_buf();
         self.folder.insert(owned.clone(), stamp);
         self.wanted.insert(owned, stamp);
@@ -1906,7 +1905,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(&off_screen, png([0, 0, 255])).unwrap();
         let updated = stamp_of(&off_screen);
-        thumbs.refresh(&off_screen);
+        thumbs.refresh(&off_screen, updated);
         assert!(!thumbs.queued.contains_key(&off_screen));
         assert_eq!(thumbs.folder.get(&off_screen), Some(&updated));
 

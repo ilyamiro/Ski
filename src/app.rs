@@ -1237,8 +1237,8 @@ impl SkiApp {
     /// which stalls the window on a big folder or a slow drive. Whatever the listing hides stays hidden.
     fn add_listed(&mut self, path: &Path) {
         let fresh = FileItem::from_path(path).filter(|item| self.listed(item));
-        if fresh.is_some() && self.settings.show_thumbnails {
-            self.thumbs.refresh(path);
+        if let Some(item) = &fresh && self.settings.show_thumbnails {
+            self.thumbs.refresh(path, (item.modified, item.size));
         }
         self.edit_listing(|items| {
             items.retain(|i| i.path != path);
