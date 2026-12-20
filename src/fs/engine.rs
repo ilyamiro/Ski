@@ -170,8 +170,25 @@ impl Outcome {
     }
 }
 
+/// An archive is encrypted. The job waits until the window sends the password; dropping the
+/// request unanswered cancels the job.
+pub struct PasswordRequest {
+    pub job: u64,
+    pub archive: PathBuf,
+    /// The password given last time did not open it.
+    pub wrong: bool,
+    reply: mpsc::Sender<String>,
+}
+
+impl PasswordRequest {
+    pub fn answer(self, password: String) {
+        let _ = self.reply.send(password);
+    }
+}
+
 pub enum Event {
     Conflict(ConflictRequest),
+    Password(PasswordRequest),
     Done { job: u64, outcome: Outcome },
 }
 
@@ -240,7 +257,33 @@ impl Worker {
         }
         let (reply, answer) = mpsc::channel();
         let request = ConflictRequest { job: self.job, target: target.to_path_buf(), source_info, target_info, reply };
-        self.events.send(Event::Conflict(request)).map_err(|_| cancelled())?;
+        match self.wait(Event::Conflict(request), answer)? {
+            Some((Decision::Cancel, _)) | None => Err(cancelled()),
+            Some((decision, all)) => {
+                if all {
+                    self.remembered = Some(decision);
+                }
+                Ok(decision)
+            }
+        }
+    }
+
+    /// The password of the encrypted `archive`; `wrong` says the last one did not open it. When the
+    /// question is dismissed the job is cancelled.
+    pub fn ask_password(&self, archive: &Path, wrong: bool) -> io::Result<String> {
+        let (reply, answer) = mpsc::channel();
+        let request = PasswordRequest { job: self.job, archive: archive.to_path_buf(), wrong, reply };
+        let password = self.wait(Event::Password(request), answer)?;
+        if password.is_none() {
+            self.shared.cancel.store(true, Relaxed);
+        }
+        password.ok_or_else(cancelled)
+    }
+
+    /// Send a question to the window and wait for its answer: `None` when it was dismissed or the
+    /// job was cancelled meanwhile.
+    fn wait<T>(&self, question: Event, answer: mpsc::Receiver<T>) -> io::Result<Option<T>> {
+        self.events.send(question).map_err(|_| cancelled())?;
         self.ctx.request_repaint();
         self.shared.waiting.store(true, Relaxed);
         let result = loop {
@@ -255,15 +298,7 @@ impl Worker {
             }
         };
         self.shared.waiting.store(false, Relaxed);
-        match result {
-            Some((Decision::Cancel, _)) | None => Err(cancelled()),
-            Some((decision, all)) => {
-                if all {
-                    self.remembered = Some(decision);
-                }
-                Ok(decision)
-            }
-        }
+        Ok(result)
     }
 
     pub fn add_bytes(&self, n: u64) {

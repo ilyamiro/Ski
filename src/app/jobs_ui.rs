@@ -62,6 +62,7 @@ impl SkiApp {
         for event in self.engine.poll() {
             match event {
                 Event::Conflict(request) => self.pending_conflicts.push_back(request),
+                Event::Password(request) => self.pending_passwords.push_back(request),
                 Event::Done { job, outcome } => {
                     changed = true;
                     if self.history_job == Some(job) {
@@ -79,6 +80,14 @@ impl SkiApp {
             let alive = self.engine.jobs.iter().any(|j| j.id == request.job && j.state == JobState::Running);
             if alive {
                 self.dialog = Some(Dialog::Conflict { request: Some(request), all: false });
+            }
+        }
+        if self.dialog.is_none()
+            && let Some(request) = self.pending_passwords.pop_front()
+        {
+            let alive = self.engine.jobs.iter().any(|j| j.id == request.job && j.state == JobState::Running);
+            if alive {
+                self.dialog = Some(Dialog::ArchivePassword { request: Some(request), password: String::new(), reveal: false, first_frame: true });
             }
         }
         if !self.engine.running() {
@@ -374,6 +383,54 @@ impl SkiApp {
             });
         }
         action
+    }
+
+    /// The password of an encrypted archive that an extraction waits for. Closing the dialog
+    /// cancels the extraction.
+    pub(super) fn archive_password_contents(&mut self, ui: &mut egui::Ui, dialog: &mut Dialog) -> bool {
+        let Dialog::ArchivePassword { request, password, reveal, first_frame } = dialog else { return false };
+        let theme = self.theme;
+        let Some(req) = request.as_ref() else { return true };
+        let name = req.archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let close = material::dialog_header(ui, tr("Encrypted archive"), Some(&name), &theme, "zip_pw_close");
+        if req.wrong {
+            ui.label(egui::RichText::new(tr("Wrong password. Try again.")).size(material::FONT_CAPTION).color(theme.red));
+        }
+
+        ui.label(egui::RichText::new(tr("Password")).size(material::FONT_CAPTION).color(theme.subtext1));
+        let focus = std::mem::take(first_frame);
+        let mut submit = false;
+        let field = material::input_frame(&theme).show(ui, |ui| {
+            // The frame fills the row like the other fields; the eye takes the end of it
+            ui.set_min_width(ui.available_width());
+            let out = egui::TextEdit::singleline(password)
+                .frame(egui::Frame::NONE)
+                .desired_width(ui.available_width() - 36.0)
+                .password(!*reveal)
+                .font(egui::FontId::proportional(material::FONT_SUBTITLE))
+                .show(ui);
+            if focus {
+                out.response.request_focus();
+            }
+            submit = out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        });
+        // The eye at the end of the field shows what was typed
+        let rect = field.response.rect;
+        let eye = egui::Rect::from_center_size(egui::pos2(rect.right() - 6.0 - material::CONTROL_HEIGHT / 2.0, rect.center().y), egui::Vec2::splat(material::CONTROL_HEIGHT));
+        let (icon, tip) = if *reveal { (icons::VISIBILITY_OFF, tr("Hide password")) } else { (icons::VISIBILITY, tr("Show password")) };
+        if ui.scope_builder(egui::UiBuilder::new().max_rect(eye), |ui| icon_button(ui, "zip_pw_reveal", icon, &theme, true, tip)).inner.clicked() {
+            *reveal = !*reveal;
+        }
+
+        let footer = material::dialog_footer(ui, &theme, FooterSpec { enabled: !password.is_empty(), ..FooterSpec::new("zip_pw", icons::LOCK_OPEN, tr("Extract")) });
+        if (footer.primary || submit) && !password.is_empty() {
+            if let Some(req) = request.take() {
+                req.answer(std::mem::take(password));
+            }
+            return true;
+        }
+        // Closing drops the request, which cancels the extraction
+        close || footer.cancel
     }
 
     /// "Replace or skip?" — the question a copy or move asks when a name is already taken.

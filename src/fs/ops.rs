@@ -414,27 +414,31 @@ fn write_zip(base: &Path, names: &[std::ffi::OsString], out: &Path, shared: &Sha
     zip.finish().map(|_| ()).map_err(io::Error::other)
 }
 
+/// Asks for the password of an encrypted archive, told whether the last one was wrong. An error
+/// (the question was dismissed) stops the extraction.
+pub type AskPassword<'a> = &'a mut dyn FnMut(bool) -> io::Result<String>;
+
 /// Unpack `archive` into the existing folder `dest`. The archive's bytes are added to the job's
 /// progress as they are read; pausing and cancelling the job work through `shared` too.
-pub fn extract(archive: &Path, dest: &Path, shared: &Shared) -> io::Result<()> {
+pub fn extract(archive: &Path, dest: &Path, shared: &Shared, ask: AskPassword) -> io::Result<()> {
     let base = shared.bytes_done.load(Relaxed);
     let size = archive.metadata().map(|m| m.len()).unwrap_or(0);
-    let result = extract_counted(archive, dest, shared, base, size);
+    let result = extract_counted(archive, dest, shared, base, size, ask);
     // The tools' own counts are close, not exact: the next archive starts where this one ends
     shared.bytes_done.store(base + size, Relaxed);
     result
 }
 
-fn extract_counted(archive: &Path, dest: &Path, shared: &Shared, base: u64, size: u64) -> io::Result<()> {
+fn extract_counted(archive: &Path, dest: &Path, shared: &Shared, base: u64, size: u64, ask: AskPassword) -> io::Result<()> {
     let name = archive.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     let ends = |exts: &[&str]| exts.iter().any(|e| name.ends_with(e));
     let open = || std::fs::File::open(archive).map(|inner| Counted { inner, shared });
-    if ends(&[".zip", ".jar", ".apk"]) {
+    if is_zip(archive) {
         let mut zip = zip::ZipArchive::new(open()?).map_err(io::Error::other)?;
-        zip.extract(dest).map_err(|e| match e {
-            zip::result::ZipError::Io(e) => e,
-            e => io::Error::other(e),
-        })
+        match zip_password(&mut zip, ask)? {
+            None => zip.extract(dest).map_err(zip_error),
+            Some(password) => extract_encrypted_zip(&mut zip, dest, password.as_bytes()),
+        }
     } else if ends(&[".tar.gz", ".tgz"]) {
         tar::Archive::new(flate2::read::GzDecoder::new(open()?)).unpack(dest)
     } else if ends(&[".tar"]) {
@@ -462,6 +466,67 @@ fn extract_counted(archive: &Path, dest: &Path, shared: &Shared, base: u64, size
     } else {
         Err(io::Error::other(tr("No tool installed to unpack this kind of archive (install 7z)")))
     }
+}
+
+fn is_zip(archive: &Path) -> bool {
+    let name = archive.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    [".zip", ".jar", ".apk"].iter().any(|e| name.ends_with(e))
+}
+
+fn zip_error(e: zip::result::ZipError) -> io::Error {
+    match e {
+        zip::result::ZipError::Io(e) => e,
+        e => io::Error::other(e),
+    }
+}
+
+/// The password of a zip with encrypted entries, asked for until it opens the first of them;
+/// `None` when nothing in the zip is encrypted.
+fn zip_password<R: Read + io::Seek>(zip: &mut zip::ZipArchive<R>, ask: AskPassword) -> io::Result<Option<String>> {
+    let Some(first) = (0..zip.len()).find(|&i| zip.by_index_raw(i).is_ok_and(|f| f.encrypted())) else { return Ok(None) };
+    let mut wrong = false;
+    loop {
+        let password = ask(wrong)?;
+        match zip.by_index_decrypt(first, password.as_bytes()) {
+            Ok(_) => return Ok(Some(password)),
+            Err(zip::result::ZipError::InvalidPassword) => wrong = true,
+            Err(e) => return Err(zip_error(e)),
+        }
+    }
+}
+
+/// Unpack a zip whose entries are encrypted with `password` (some may be plain). Names that would
+/// land outside `dest` are skipped, and links are made only when they point down inside it.
+fn extract_encrypted_zip<R: Read + io::Seek>(zip: &mut zip::ZipArchive<R>, dest: &Path, password: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for i in 0..zip.len() {
+        let encrypted = zip.by_index_raw(i).map_err(zip_error)?.encrypted();
+        let mut entry = if encrypted { zip.by_index_decrypt(i, password) } else { zip.by_index(i) }.map_err(zip_error)?;
+        let Some(name) = entry.enclosed_name() else { continue };
+        let path = dest.join(name);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&path)?;
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if entry.is_symlink() {
+            let mut target = String::new();
+            entry.read_to_string(&mut target)?;
+            let target = Path::new(&target);
+            if target.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+                let _ = std::fs::remove_file(&path);
+                std::os::unix::fs::symlink(target, &path)?;
+            }
+            continue;
+        }
+        io::copy(&mut entry, &mut std::fs::File::create(&path)?)?;
+        if let Some(mode) = entry.unix_mode() {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode & 0o777 | 0o600))?;
+        }
+    }
+    Ok(())
 }
 
 /// Runs `command` with `archive` fed to its stdin, counting the bytes. A cancelled job kills it.
@@ -547,11 +612,21 @@ fn extract_rar(archive: &Path, dest: &Path, shared: &Shared, base: u64, size: u6
 }
 
 /// Extract into a fresh folder next to the archive (`<archive stem>`), returning that folder.
-pub fn extract_beside(archive: &Path, shared: &Shared) -> io::Result<PathBuf> {
+pub fn extract_beside(archive: &Path, shared: &Shared, ask: AskPassword) -> io::Result<PathBuf> {
     let parent = archive.parent().ok_or_else(|| io::Error::other("no parent folder"))?;
+    // An encrypted zip asks for its password before its folder appears; one that cannot be read
+    // is left to the extraction to report
+    let mut known = match is_zip(archive).then(|| std::fs::File::open(archive).ok().and_then(|f| zip::ZipArchive::new(io::BufReader::new(f)).ok())).flatten() {
+        Some(mut zip) => zip_password(&mut zip, ask)?,
+        None => None,
+    };
+    let mut ask = |wrong: bool| match known.take() {
+        Some(password) => Ok(password),
+        None => ask(wrong),
+    };
     let dest = unique_path(parent, std::ffi::OsStr::new(&archive_stem(archive)), "extracted");
     std::fs::create_dir(&dest)?;
-    match extract(archive, &dest, shared) {
+    match extract(archive, &dest, shared, &mut ask) {
         Ok(()) => Ok(dest),
         Err(e) => {
             let _ = std::fs::remove_dir_all(&dest);
@@ -596,9 +671,51 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let archive = root.join("sample.rar");
         std::fs::write(&archive, SAMPLE_RAR).unwrap();
-        let dest = extract_beside(&archive, &Default::default()).unwrap();
+        let dest = extract_beside(&archive, &Default::default(), &mut |_| Err(engine::cancelled())).unwrap();
         assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "hello");
         assert_eq!(std::fs::read_to_string(dest.join("d/e/b.txt")).unwrap(), "world!!");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn encrypted_zips_ask_for_the_password_until_it_fits() {
+        use zip::unstable::write::FileOptionsExt;
+        let root = std::env::temp_dir().join(format!("ski_zip_password_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let plain = zip::write::SimpleFileOptions::default();
+        for (name, locked) in [
+            ("aes.zip", plain.with_aes_encryption(zip::AesMode::Aes256, "secret")),
+            ("zipcrypto.zip", plain.with_deprecated_encryption(b"secret").unwrap()),
+        ] {
+            let archive = root.join(name);
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+            zip.start_file("readme.txt", plain).unwrap();
+            zip.write_all(b"open").unwrap();
+            zip.start_file("d/secret.txt", locked).unwrap();
+            zip.write_all(b"hidden").unwrap();
+            zip.finish().unwrap();
+
+            // A ZipCrypto check byte lets 1 wrong password in 256 through, so only AES tries one
+            let mut answers = if name == "aes.zip" { vec!["wrong", "secret"] } else { vec!["secret"] }.into_iter();
+            let mut asked = Vec::new();
+            let folder = root.join(archive_stem(&archive));
+            let dest = extract_beside(&archive, &Default::default(), &mut |wrong| {
+                assert!(!folder.exists(), "{name}: the folder appears only once the password fits");
+                asked.push(wrong);
+                Ok(answers.next().unwrap().to_owned())
+            })
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(asked, if name == "aes.zip" { vec![false, true] } else { vec![false] }, "{name}");
+            assert_eq!(std::fs::read_to_string(dest.join("readme.txt")).unwrap(), "open", "{name}");
+            assert_eq!(std::fs::read_to_string(dest.join("d/secret.txt")).unwrap(), "hidden", "{name}");
+            std::fs::remove_dir_all(&dest).unwrap();
+
+            // Dismissing the question cancels and leaves no folder behind
+            let err = extract_beside(&archive, &Default::default(), &mut |_| Err(engine::cancelled())).unwrap_err();
+            assert!(engine::is_cancel(&err), "{name}");
+            assert!(!dest.exists(), "{name}");
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -640,7 +757,7 @@ pub(crate) mod tests {
                 assert_eq!(shared.files_done.load(Relaxed), 2, "{fmt:?}");
             }
             let shared = engine::Shared::default();
-            let dest = extract_beside(&out, &shared).unwrap_or_else(|e| panic!("{fmt:?} extract: {e}"));
+            let dest = extract_beside(&out, &shared, &mut |_| Err(engine::cancelled())).unwrap_or_else(|e| panic!("{fmt:?} extract: {e}"));
             assert_eq!(shared.bytes_done.load(Relaxed), out.metadata().unwrap().len(), "{fmt:?}");
             assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "hello", "{fmt:?}");
             assert_eq!(std::fs::read_to_string(dest.join("d/e/b.txt")).unwrap(), "world", "{fmt:?}");

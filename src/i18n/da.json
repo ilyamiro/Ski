@@ -765,6 +765,8 @@
   "Password": "Adgangskode",
   "Hide password": "Skjul adgangskode",
   "Show password": "Vis adgangskode",
+  "Encrypted archive": "Krypteret arkiv",
+  "Wrong password. Try again.": "Forkert adgangskode. Prøv igen.",
   "Remember password": "Husk adgangskode",
   "Servers": "Servere",
   "Remember passwords": "Husk adgangskoder",

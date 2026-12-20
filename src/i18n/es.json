@@ -765,6 +765,8 @@
   "Password": "Contraseña",
   "Hide password": "Ocultar contraseña",
   "Show password": "Mostrar contraseña",
+  "Encrypted archive": "Archivo cifrado",
+  "Wrong password. Try again.": "Contraseña incorrecta. Inténtalo de nuevo.",
   "Remember password": "Recordar contraseña",
   "Servers": "Servidores",
   "Remember passwords": "Recordar contraseñas",

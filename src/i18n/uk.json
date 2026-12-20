@@ -765,6 +765,8 @@
   "Password": "Пароль",
   "Hide password": "Сховати пароль",
   "Show password": "Показати пароль",
+  "Encrypted archive": "Зашифрований архів",
+  "Wrong password. Try again.": "Неправильний пароль. Спробуйте ще раз.",
   "Remember password": "Запам'ятати пароль",
   "Servers": "Сервери",
   "Remember passwords": "Запам'ятовувати паролі",

@@ -765,6 +765,8 @@
   "Password": "Hasło",
   "Hide password": "Ukryj hasło",
   "Show password": "Pokaż hasło",
+  "Encrypted archive": "Zaszyfrowane archiwum",
+  "Wrong password. Try again.": "Nieprawidłowe hasło. Spróbuj ponownie.",
   "Remember password": "Zapamiętaj hasło",
   "Servers": "Serwery",
   "Remember passwords": "Zapamiętuj hasła",

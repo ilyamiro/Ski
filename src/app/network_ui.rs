@@ -642,9 +642,11 @@ impl SkiApp {
             ui.label(egui::RichText::new(label).size(material::FONT_CAPTION).color(theme.subtext1));
             let mut entered = false;
             let frame = material::input_frame(&theme).show(ui, |ui| {
+                // The frame fills the row like the other fields; the eye takes the end of it
+                ui.set_min_width(ui.available_width());
                 let out = egui::TextEdit::singleline(value)
                     .frame(egui::Frame::NONE)
-                    .desired_width(if secret { ui.available_width() - 28.0 } else { f32::INFINITY })
+                    .desired_width(if secret { ui.available_width() - 36.0 } else { f32::INFINITY })
                     .hint_text(hint)
                     .password(secret)
                     .font(egui::FontId::proportional(material::FONT_SUBTITLE))
@@ -666,7 +668,7 @@ impl SkiApp {
         let (entered, rect) = field(ui, secret_label, password, "", !*reveal, focus && (is_passphrase || !user.is_empty()));
         submit |= entered;
         // The eye at the end of the password field shows what was typed
-        let eye = egui::Rect::from_min_size(egui::pos2(rect.right() - 6.0 - 28.0, rect.center().y - 14.0), egui::vec2(28.0, 28.0));
+        let eye = egui::Rect::from_center_size(egui::pos2(rect.right() - 6.0 - material::CONTROL_HEIGHT / 2.0, rect.center().y), egui::Vec2::splat(material::CONTROL_HEIGHT));
         let (icon, tip) = if *reveal { (icons::VISIBILITY_OFF, tr("Hide password")) } else { (icons::VISIBILITY, tr("Show password")) };
         if ui.scope_builder(egui::UiBuilder::new().max_rect(eye), |ui| icon_button(ui, "login_reveal", icon, &theme, true, tip)).inner.clicked() {
             *reveal = !*reveal;

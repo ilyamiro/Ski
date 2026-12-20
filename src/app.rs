@@ -43,7 +43,7 @@ use crate::fs::{
     trash,
 };
 use crate::fs::batch_rename::{self, Entry as RenameEntry, Mode as RenameMode, Rules as RenameRules};
-use crate::fs::engine::{self, ConflictRequest, Effect, Engine, JobKind, Op, Outcome};
+use crate::fs::engine::{self, ConflictRequest, Effect, Engine, JobKind, Op, Outcome, PasswordRequest};
 use crate::fs::history::{Edit, History, UndoEntry};
 use crate::fs::templates::{self, Template};
 use crate::fs::ops::{self, ArchiveFormat};
@@ -461,6 +461,8 @@ pub(crate) enum Dialog {
     Shortcuts,
     /// A copy or move found its target name taken and waits for the answer.
     Conflict { request: Option<ConflictRequest>, all: bool },
+    /// An extraction found the archive encrypted and waits for its password.
+    ArchivePassword { request: Option<PasswordRequest>, password: String, reveal: bool, first_frame: bool },
     SelectPattern { pattern: String, case: bool, first_frame: bool },
     /// A dialog a plugin draws itself: the plugin's id.
     Plugin(&'static str),
@@ -575,6 +577,7 @@ pub struct SkiApp {
     /// The folder size mode the View options switch went on from, which turning it off restores.
     sizes_before_always: crate::settings::FolderSizeMode,
     pending_conflicts: VecDeque<ConflictRequest>,
+    pending_passwords: VecDeque<PasswordRequest>,
     jobs_popover: bool,
     jobs_button_rect: egui::Rect,
     /// Where each listed item was drawn last frame (for the menu key).
@@ -791,6 +794,7 @@ impl SkiApp {
             job_removals: HashMap::new(),
             sizes_before_always: crate::settings::FolderSizeMode::OnDemand,
             pending_conflicts: VecDeque::new(),
+            pending_passwords: VecDeque::new(),
             jobs_popover: false,
             jobs_button_rect: egui::Rect::NOTHING,
             last_item_rects: Vec::new(),
@@ -1494,7 +1498,7 @@ impl SkiApp {
                         if w.shared.checkpoint().is_err() {
                             break;
                         }
-                        if let Err(err) = ops::extract(item, &dest, &w.shared) {
+                        if let Err(err) = ops::extract(item, &dest, &w.shared, &mut |wrong| w.ask_password(item, wrong)) {
                             if engine::is_cancel(&err) {
                                 break;
                             }
@@ -1541,7 +1545,7 @@ impl SkiApp {
                 if w.shared.checkpoint().is_err() {
                     break;
                 }
-                match ops::extract_beside(archive, &w.shared) {
+                match ops::extract_beside(archive, &w.shared, &mut |wrong| w.ask_password(archive, wrong)) {
                     Ok(dir) => made.push(dir),
                     Err(err) if engine::is_cancel(&err) => break,
                     Err(err) => failures.push(format!("{}: {err}", archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
@@ -5584,6 +5588,7 @@ impl SkiApp {
                             Dialog::Compress { .. } => self.compress_contents(ui, &mut dialog),
                             Dialog::Shortcuts => self.shortcuts_contents(ui),
                             Dialog::Conflict { .. } => self.conflict_dialog_contents(ui, &mut dialog),
+                            Dialog::ArchivePassword { .. } => self.archive_password_contents(ui, &mut dialog),
                             Dialog::SelectPattern { .. } => self.select_pattern_contents(ui, &mut dialog),
                             Dialog::QuickLook { .. } => self.quick_look_contents(ui, &mut dialog),
                             Dialog::Plugin(_) => self.plugin_dialog_contents(ui, &mut dialog),
