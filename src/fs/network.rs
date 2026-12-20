@@ -572,6 +572,18 @@ pub fn mount_of(path: &Path) -> Option<Mount> {
     MOUNTS.read().ok()?.iter().filter(|m| path.starts_with(&m.local)).max_by_key(|m| m.local.as_os_str().len()).cloned()
 }
 
+/// The folder of the mount `path` lies on, found without reading anything.
+pub fn mount_root(path: &Path) -> Option<PathBuf> {
+    for root in [gvfs_root().to_path_buf(), helper_root()] {
+        if let Ok(rest) = path.strip_prefix(&root)
+            && let Some(first) = rest.components().next()
+        {
+            return Some(root.join(first));
+        }
+    }
+    REMOTE_ROOTS.read().ok()?.iter().filter(|r| path.starts_with(r)).max_by_key(|r| r.as_os_str().len()).cloned()
+}
+
 /// The server address of a folder that lies on a server, whether or not it is connected now.
 pub fn address_of(path: &Path) -> Option<Address> {
     let mount = mount_of(path)?;

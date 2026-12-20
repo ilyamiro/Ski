@@ -398,6 +398,19 @@ impl FileItem {
     }
 
     pub fn from_path(path: &Path) -> Option<Self> {
+        Self::from_metadata(path, path.symlink_metadata().ok())
+    }
+
+    /// Watch events include removals. Distinguish a vanished entry from a failed lookup.
+    pub fn from_watched_path(path: &Path) -> std::io::Result<Option<Self>> {
+        match path.symlink_metadata() {
+            Ok(meta) => Ok(Self::from_metadata(path, Some(meta))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn from_metadata(path: &Path, symlink_meta: Option<std::fs::Metadata>) -> Option<Self> {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -405,7 +418,6 @@ impl FileItem {
 
         let is_hidden = name.starts_with('.');
 
-        let symlink_meta = std::fs::symlink_metadata(path).ok();
         let is_symlink = symlink_meta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
 
         // Follow a symlink for the actual metadata if possible; anything else is already read (a second stat per file is slow on network and USB drives)
