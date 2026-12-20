@@ -97,7 +97,7 @@ impl Language {
             Language::Danish => include_str!("da.json"),
             Language::Ukrainian => include_str!("uk.json"),
             Language::Chinese => include_str!("zh.json"),
-             Language::Polish => include_str!("pl.json"),
+            Language::Polish => include_str!("pl.json"),
         }
     }
 
@@ -125,7 +125,7 @@ impl Language {
             Language::French => usize::from(n > 1),
             Language::Vietnamese | Language::Chinese => 0,
             Language::Russian | Language::Ukrainian | Language::Polish => {
-                if n % 10 == 1 && n % 100 != 11 {
+                if n % 10 == 1 && n % 100 != 11 && (self != Language::Polish || n == 1) {
                     0
                 } else if (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100)) {
                     1
@@ -379,6 +379,9 @@ mod tests {
         assert_eq!(Language::French.plural_form(0), 0);
         assert_eq!(Language::from_code("ru_RU.UTF-8"), Some(Language::Russian));
         assert_eq!(Language::Ukrainian.plural_form(22), 1);
+        assert_eq!(Language::Polish.plural_form(1), 0);
+        assert_eq!(Language::Polish.plural_form(22), 1);
+        assert_eq!(Language::Polish.plural_form(21), 2);
         assert_eq!(Language::from_code("zh_CN.UTF-8"), Some(Language::Chinese));
     }
 }
