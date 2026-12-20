@@ -21,9 +21,16 @@ const BURST: usize = 300;
 const MIXED_FOLDERS: usize = 100;
 /// The folders of a growing list of results are re-registered at most this often.
 const MIXED_EVERY: Duration = Duration::from_millis(400);
+/// A remote lookup that failed is tried again after this, doubling each time it fails again...
+const RETRY: Duration = Duration::from_secs(2);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+/// ...and given up after this many failures in a row, until the file changes again.
+const RETRIES: u32 = 8;
 
 type Changes = BTreeMap<PathBuf, bool>;
-type RemoteBatch = (Changes, HashMap<PathBuf, FileItem>);
+/// What a background read found: the changes to apply, the entries it read, and the changes whose
+/// lookup failed for a reason other than the file being gone.
+type RemoteBatch = (Changes, HashMap<PathBuf, FileItem>, Changes);
 type Lookup<'a> = &'a dyn Fn(&Path) -> Option<FileItem>;
 
 pub(super) struct Watching {
@@ -33,9 +40,8 @@ pub(super) struct Watching {
     active: Vec<PathBuf>,
     /// Changed paths, and whether any change to each one finished writing it.
     pending: Changes,
-    // One remote batch at a time. A stalled share must not pile up threads or hold up local events.
-    remote_queue: Changes,
-    remote_read: Option<mpsc::Receiver<RemoteBatch>>,
+    /// Remote lookups, by the mount they are on.
+    remote: HashMap<PathBuf, RemoteShare>,
     overflow: bool,
     gone: Vec<PathBuf>,
     first: Option<Instant>,
@@ -45,14 +51,24 @@ pub(super) struct Watching {
     mixed_at: Instant,
 }
 
+/// One batch of lookups at a time per mount: a stalled share must not pile up threads, hold up
+/// local events or hold up another share.
+#[derive(Default)]
+struct RemoteShare {
+    queue: Changes,
+    read: Option<mpsc::Receiver<RemoteBatch>>,
+    /// Batches in a row that had a failed lookup, and when the next try is due.
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
 impl Watching {
     pub(super) fn new(ctx: &egui::Context) -> Self {
         Self {
             watcher: Watcher::new(ctx),
             active: Vec::new(),
             pending: BTreeMap::new(),
-            remote_queue: Changes::new(),
-            remote_read: None,
+            remote: HashMap::new(),
             overflow: false,
             gone: Vec::new(),
             first: None,
@@ -78,32 +94,81 @@ impl Watching {
     }
 
     fn queue_remote(&mut self, path: PathBuf, settled: bool) {
-        *self.remote_queue.entry(path).or_default() |= settled;
+        let share = self.remote.entry(network::mount_root(&path).unwrap_or_default()).or_default();
+        *share.queue.entry(path).or_default() |= settled;
     }
 
-    fn start_remote_read(&mut self, ctx: &egui::Context) {
-        if self.remote_read.is_some() || self.remote_queue.is_empty() {
-            return;
-        }
-        let mut changes = std::mem::take(&mut self.remote_queue);
-        let (tx, rx) = mpsc::channel();
-        self.remote_read = Some(rx);
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let mut items = HashMap::new();
-            changes.retain(|path, _| match FileItem::from_watched_path(path) {
-                Ok(Some(item)) => {
-                    items.insert(path.clone(), item);
-                    true
+    /// The batches that finished since the last frame. A failed lookup is queued again, to be tried
+    /// once its share has had time to recover.
+    fn finished_remote_reads(&mut self) -> Vec<(Changes, HashMap<PathBuf, FileItem>)> {
+        let mut done = Vec::new();
+        for share in self.remote.values_mut() {
+            let Some(rx) = &share.read else { continue };
+            match rx.try_recv() {
+                Ok((changes, items, failed)) => {
+                    share.read = None;
+                    if failed.is_empty() {
+                        share.failures = 0;
+                    } else {
+                        share.failures += 1;
+                        if share.failures < RETRIES {
+                            let wait = RETRY.saturating_mul(1 << (share.failures - 1).min(5)).min(RETRY_MAX);
+                            share.retry_at = Some(Instant::now() + wait);
+                            for (path, settled) in failed {
+                                *share.queue.entry(path).or_default() |= settled;
+                            }
+                        } else {
+                            share.failures = 0;
+                        }
+                    }
+                    done.push((changes, items));
                 }
-                Ok(None) => true,
-                // A temporary server error does not mean the file was deleted.
-                Err(_) => false,
-            });
-            if tx.send((changes, items)).is_ok() {
-                ctx.request_repaint();
+                Err(mpsc::TryRecvError::Disconnected) => share.read = None,
+                Err(mpsc::TryRecvError::Empty) => {}
             }
-        });
+        }
+        done
+    }
+
+    fn start_remote_reads(&mut self, ctx: &egui::Context) {
+        self.remote.retain(|_, share| share.read.is_some() || !share.queue.is_empty());
+        for share in self.remote.values_mut() {
+            if share.read.is_some() || share.queue.is_empty() {
+                continue;
+            }
+            if let Some(due) = share.retry_at {
+                let now = Instant::now();
+                if now < due {
+                    ctx.request_repaint_after(due - now);
+                    continue;
+                }
+                share.retry_at = None;
+            }
+            let queued = std::mem::take(&mut share.queue);
+            let (tx, rx) = mpsc::channel();
+            share.read = Some(rx);
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let (mut changes, mut items, mut failed) = (Changes::new(), HashMap::new(), Changes::new());
+                for (path, settled) in queued {
+                    match FileItem::from_watched_path(&path) {
+                        Ok(found) => {
+                            if let Some(item) = found {
+                                items.insert(path.clone(), item);
+                            }
+                            changes.insert(path, settled);
+                        }
+                        // A temporary server error does not mean the file was deleted.
+                        Err(_) => {
+                            failed.insert(path, settled);
+                        }
+                    }
+                }
+                if tx.send((changes, items, failed)).is_ok() {
+                    ctx.request_repaint();
+                }
+            });
+        }
     }
 
     fn clear(&mut self) {
@@ -170,27 +235,20 @@ impl SkiApp {
 
     /// Once per frame: collect what the monitors report and, when it has gone quiet, apply it.
     pub(super) fn poll_watch(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.watching.remote_read {
-            match rx.try_recv() {
-                Ok((changes, items)) => {
-                    self.watching.remote_read = None;
-                    if self.pending_reload.is_some() {
-                        // The listing may have been read before the event. Recheck just these
-                        // paths after it lands rather than restarting the whole scan.
-                        for (path, settled) in changes {
-                            self.watching.queue_remote(path, settled);
-                        }
-                    } else {
-                        self.apply_disk_changes(changes, false, Vec::new(), &|p| items.get(p).cloned());
-                    }
+        for (changes, items) in self.watching.finished_remote_reads() {
+            if self.pending_reload.is_some() {
+                // The listing may have been read before the event. Recheck just these
+                // paths after it lands rather than restarting the whole scan.
+                for (path, settled) in changes {
+                    self.watching.queue_remote(path, settled);
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self.watching.remote_read = None,
-                Err(mpsc::TryRecvError::Empty) => {}
+            } else if !changes.is_empty() {
+                self.apply_disk_changes(changes, false, Vec::new(), &|p| items.get(p).cloned());
             }
         }
         self.collect_watch_events(ctx);
         if self.pending_reload.is_none() {
-            self.watching.start_remote_read(ctx);
+            self.watching.start_remote_reads(ctx);
         }
     }
 
@@ -431,10 +489,9 @@ mod tests {
         app.watching.active = vec![dir.clone()];
         let (listing, rx) = mpsc::channel();
         app.pending_reload = Some((dir.clone(), rx));
-        let (batch, rx) = mpsc::channel();
-        app.watching.remote_read = Some(rx);
         let path = dir.join("deleted.mp4");
-        batch.send((Changes::from([(path.clone(), true)]), HashMap::new())).unwrap();
+        let batch = reading(&mut app, &path);
+        batch.send((Changes::from([(path.clone(), true)]), HashMap::new(), Changes::new())).unwrap();
         app.poll_watch(&ctx);
         let mut old = FileItem::sample("deleted.mp4", crate::fs::file_item::FileType::Other);
         old.path = path;
@@ -449,8 +506,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = SkiApp::new(std::env::temp_dir(), SerpantinumTheme::default(), Settings::default(), &ctx);
         let file = network::gvfs_root().join("ski-busy-test/movie.mp4");
-        let (reader, rx) = mpsc::channel();
-        app.watching.remote_read = Some(rx);
+        let reader = reading(&mut app, &file);
         for settled in [false, true, false] {
             app.watching.pending.insert(file.clone(), settled);
             let ready = Instant::now() - LONGEST;
@@ -458,7 +514,49 @@ mod tests {
             app.watching.last = Some(ready);
             app.poll_watch(&ctx);
         }
-        assert_eq!(app.watching.remote_queue, Changes::from([(file, true)]));
-        assert!(reader.send((Changes::new(), HashMap::new())).is_ok(), "the in-flight read was replaced");
+        assert_eq!(share(&mut app, &file).queue, Changes::from([(file, true)]));
+        assert!(reader.send((Changes::new(), HashMap::new(), Changes::new())).is_ok(), "the in-flight read was replaced");
+    }
+
+    #[test]
+    fn a_stalled_share_does_not_hold_up_another() {
+        let ctx = egui::Context::default();
+        let mut app = SkiApp::new(std::env::temp_dir(), SerpantinumTheme::default(), Settings::default(), &ctx);
+        let stalled = network::gvfs_root().join(format!("ski-stalled-{}", std::process::id())).join("movie.mp4");
+        let _never_answers = reading(&mut app, &stalled);
+        let dir = network::gvfs_root().join(format!("ski-other-{}", std::process::id()));
+        let path = dir.join("missing.txt");
+        let mut item = FileItem::sample("missing.txt", crate::fs::file_item::FileType::Other);
+        item.path = path.clone();
+        app.items = vec![item];
+        app.current_path = dir.clone();
+        app.watching.active = vec![dir];
+        app.watching.queue_remote(path, true);
+        wait_for_removal(&mut app, &ctx);
+        assert!(share(&mut app, &stalled).read.is_some());
+    }
+
+    #[test]
+    fn a_failed_remote_lookup_is_tried_again_later() {
+        let ctx = egui::Context::default();
+        let mut app = SkiApp::new(std::env::temp_dir(), SerpantinumTheme::default(), Settings::default(), &ctx);
+        let file = network::gvfs_root().join("ski-flaky-test/movie.mp4");
+        let reader = reading(&mut app, &file);
+        reader.send((Changes::new(), HashMap::new(), Changes::from([(file.clone(), true)]))).unwrap();
+        app.poll_watch(&ctx);
+        let share = share(&mut app, &file);
+        assert_eq!(share.queue, Changes::from([(file, true)]), "the change is kept for another try");
+        assert!(share.read.is_none() && share.retry_at.is_some_and(|due| due > Instant::now()), "the retry waits");
+    }
+
+    fn share<'a>(app: &'a mut SkiApp, path: &Path) -> &'a mut RemoteShare {
+        app.watching.remote.entry(network::mount_root(path).unwrap()).or_default()
+    }
+
+    /// Mark a read as in flight on the share `path` is on; it ends with what is sent on the result.
+    fn reading(app: &mut SkiApp, path: &Path) -> mpsc::Sender<RemoteBatch> {
+        let (tx, rx) = mpsc::channel();
+        share(app, path).read = Some(rx);
+        tx
     }
 }
