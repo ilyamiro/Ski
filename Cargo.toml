@@ -1,6 +1,6 @@
 [package]
 name = "ski"
-version = "0.7.12"
+version = "0.7.13"
 edition = "2024"
 description = "A small, fast, keyboard-friendly file manager"
 license = "MIT"
