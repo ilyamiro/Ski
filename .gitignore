@@ -6,7 +6,6 @@ CLAUDE.md
 .claude/
 .agents/
 .omc/
-.codebase-memory/
 
 # Misc
 .direnv/
