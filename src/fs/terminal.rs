@@ -31,6 +31,11 @@ fn on_path(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
 }
 
+fn lookup<'a>(table: &[(&str, &'a [&'a str])], program: &str) -> Option<&'a [&'a str]> {
+    let name = Path::new(program).file_name()?.to_str()?;
+    table.iter().find(|(known, _)| *known == name).map(|(_, args)| *args)
+}
+
 /// The terminal that would be started, for the settings hint.
 pub fn detect(custom: &str) -> Option<String> {
     if let Some(program) = custom.split_whitespace().next() {
@@ -55,10 +60,9 @@ pub fn open_in(dir: &Path, custom: &str) -> io::Result<()> {
     let mut parts: Vec<String> = custom.split_whitespace().map(|p| fill(p, dir)).collect();
     if parts.is_empty() {
         let env = std::env::var("TERMINAL").ok().filter(|t| t.split_whitespace().next().is_some_and(on_path));
-        let known = |program: &str| TERMINALS.iter().find(|(name, _)| *name == program).map(|(_, args)| *args);
         if let Some(env) = env {
             parts = env.split_whitespace().map(str::to_owned).collect();
-            if let Some(args) = parts.first().and_then(|p| known(p)) {
+            if let Some(args) = parts.first().and_then(|p| lookup(TERMINALS, p)) {
                 parts.extend(args.iter().map(|a| fill(a, dir)));
             }
         } else if let Some((name, args)) = TERMINALS.iter().find(|(name, _)| on_path(name)) {
@@ -91,6 +95,7 @@ const RUNS: &[(&str, &[&str])] = &[
     ("wezterm", &["start", "--"]),
     ("tilix", &["-e"]),
     ("terminator", &["-x"]),
+    ("lxterminal", &["-e"]),
     ("mate-terminal", &["-x"]),
     ("urxvt", &["-e"]),
     ("xterm", &["-e"]),
@@ -108,11 +113,10 @@ pub fn run(command: &[String], custom: &str) -> Option<io::Result<()>> {
         .map(str::to_owned)
         .or(env)
         .or_else(|| RUNS.iter().map(|(name, _)| *name).find(|name| on_path(name)).map(str::to_owned))?;
-    let name = Path::new(&chosen).file_name()?.to_string_lossy().into_owned();
-    let (_, before) = RUNS.iter().find(|(known, _)| *known == name)?;
+    let before = lookup(RUNS, &chosen)?;
     Some(
         Command::new(&chosen)
-            .args(*before)
+            .args(before)
             .args(command)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -145,6 +149,14 @@ mod tests {
     fn folder_placeholder_is_filled() {
         assert_eq!(fill("--working-directory={}", Path::new("/a b")), "--working-directory=/a b");
         assert_eq!(detect("mycterm --flag").as_deref(), Some("mycterm"));
+    }
+
+    #[test]
+    fn lookup_matches_full_paths_and_every_known_terminal() {
+        assert_eq!(lookup(TERMINALS, "/usr/bin/kitty"), Some(&["--directory", "{}"][..]));
+        assert_eq!(lookup(RUNS, "/usr/bin/lxterminal"), Some(&["-e"][..]));
+        assert_eq!(lookup(RUNS, "unknown-term"), None);
+        assert!(TERMINALS.iter().all(|(name, _)| lookup(RUNS, name).is_some()));
     }
 
     #[test]
