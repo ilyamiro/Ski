@@ -2806,6 +2806,8 @@ impl eframe::App for SkiApp {
             if let Some(err) = &self.error_message {
                 material::empty_state(ui, &self.theme, icons::INFO, tr("This folder can't be opened"), Some(err));
             } else if self.items.is_empty() {
+                // An empty folder draws no listing, which is what sets the area that takes drops
+                self.dnd_view = ui.available_rect_before_wrap();
                 let (icon, title, hint) = if self.loading {
                     (icons::FOLDER, tr("Loading…"), None)
                 } else if !self.search_query.trim().is_empty() {
