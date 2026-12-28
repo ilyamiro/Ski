@@ -15,7 +15,7 @@ FROM debian:bookworm-slim
 # GUI libraries are loaded at run time (Wayland, X11, OpenGL), plus the tools Ski shells out to
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 libx11-6 libx11-xcb1 libxcursor1 libxi6 libxrandr2 \
+      libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 libx11-6 libx11-xcb1 libxcursor1 libxfixes3 libxi6 libxrandr2 \
       libgl1 libegl1 libgl1-mesa-dri \
       xdg-utils shared-mime-info \
       tar xz-utils bzip2 zstd p7zip-full \

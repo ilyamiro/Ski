@@ -10,6 +10,7 @@ let
     libxkbcommon
     libx11
     libxcursor
+    libxfixes
     libxi
     libxrandr
     fontconfig

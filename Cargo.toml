@@ -61,7 +61,7 @@ license-file = ["LICENSE", "0"]
 section = "utils"
 priority = "optional"
 extended-description = "A small, fast, keyboard-friendly file manager, which can also serve as the system's file chooser dialog."
-depends = "libc6, libwayland-client0, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcursor1, libxi6, libxrandr2, libgl1, libegl1, xdg-utils"
+depends = "libc6, libwayland-client0, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcursor1, libxfixes3, libxi6, libxrandr2, libgl1, libegl1, xdg-utils"
 recommends = "ffmpeg, p7zip-full, libarchive-tools, shared-mime-info, gvfs-backends, gvfs-fuse"
 assets = [
     ["target/stage/usr/bin/ski", "usr/bin/", "755"],
@@ -97,6 +97,7 @@ libxkbcommon = "*"
 libxkbcommon-x11 = "*"
 libX11 = "*"
 libXcursor = "*"
+libXfixes = "*"
 libXi = "*"
 libXrandr = "*"
 mesa-libGL = "*"
