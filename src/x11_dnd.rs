@@ -12,6 +12,8 @@ use std::ffi::CString;
 use std::os::raw::{c_int, c_long, c_uchar, c_uint, c_ulong};
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::Once;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::time::{Duration, Instant};
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
@@ -23,11 +25,14 @@ use crate::wayland_dnd::{render_icon, IconStyle, ICON_SIZE};
 
 /// Highest XDND version spoken; targets of an older one are spoken to in theirs.
 const VERSION: c_long = 5;
-/// How long a target may take, after the drop, to read the files and say it is done.
+/// How long a target may take, once the button is let go, to read the files and say it is done.
 const FINISH_WAIT: Duration = Duration::from_secs(10);
 /// Kinds of window shape (X SHAPE extension), as XFixes names them.
 const SHAPE_BOUNDING: c_int = 0;
 const SHAPE_INPUT: c_int = 2;
+
+/// Our connection, for the error hook to know its errors by.
+static CONNECTION: AtomicPtr<Display> = AtomicPtr::new(ptr::null_mut());
 
 struct Atoms {
     aware: Atom,
@@ -59,6 +64,8 @@ struct Target {
     waiting: bool,
     /// Root coordinates last sent.
     sent: Option<(c_int, c_int)>,
+    /// Where the pointer is by now, sent once the target has answered.
+    pos: (c_int, c_int),
 }
 
 /// The picture of the files that follows the pointer outside Ski's window.
@@ -73,10 +80,10 @@ struct Drag {
     uris: String,
     text: String,
     target: Option<Target>,
-    /// Released while the status of the last position was still on its way.
-    release_pending: bool,
-    /// When the drop was sent; the drag lasts until the target says it is finished.
-    dropped: Option<Instant>,
+    /// When the button was let go; the drag lasts until the target says it is finished.
+    released: Option<Instant>,
+    /// The drop was sent, which waits for the answer to the last position.
+    dropped: bool,
 }
 
 pub struct X11Dnd {
@@ -106,6 +113,10 @@ impl X11Dnd {
             if display.is_null() {
                 return None;
             }
+            // A target may close at any moment; winit would take the error for one of its own calls' and panic
+            static HOOK: Once = Once::new();
+            HOOK.call_once(|| winit::platform::x11::register_xlib_error_hook(Box::new(|display, _| display == CONNECTION.load(Ordering::Relaxed).cast())));
+            CONNECTION.store(display, Ordering::Relaxed);
             let root = (xlib.XDefaultRootWindow)(display);
             let source = (xlib.XCreateSimpleWindow)(display, root, -10, -10, 1, 1, 0, 0, 0);
             let intern = |name: &str| {
@@ -141,7 +152,8 @@ impl X11Dnd {
     /// Called on every frame of Ski's own drag of `paths`: follows the pointer over other windows.
     /// True while it is over another program's window that takes part in drags.
     pub fn update(&mut self, paths: &[PathBuf], style: &IconStyle) -> bool {
-        if self.drag.as_ref().is_some_and(|d| d.dropped.is_some()) {
+        // The last drop is still being read; this drag goes out once that is over
+        if self.drag.as_ref().is_some_and(|d| d.released.is_some()) {
             return false;
         }
         if self.drag.is_none() {
@@ -150,7 +162,7 @@ impl X11Dnd {
             // SAFETY: our own connection and window
             unsafe { (self.xlib.XSetSelectionOwner)(self.display, self.atoms.selection, self.source, xlib::CurrentTime) };
             let image = self.drag_image(paths.len(), style);
-            self.drag = Some(Drag { image, uris, text, target: None, release_pending: false, dropped: None });
+            self.drag = Some(Drag { image, uris, text, target: None, released: None, dropped: false });
         }
         let (inside, under) = self.window_under_pointer();
         self.move_image(!inside);
@@ -159,15 +171,16 @@ impl X11Dnd {
             if let Some(old) = self.drag.as_mut().and_then(|d| d.target.take()) {
                 self.send((old.window, old.proxy), self.atoms.leave, [0; 4]);
             }
-            if let Some((window, proxy, version, _)) = under {
-                let target = Target { window, proxy, version: version.min(VERSION), accepted: false, waiting: false, sent: None };
+            if let Some((window, proxy, version, pos)) = under {
+                let target = Target { window, proxy, version: version.min(VERSION), accepted: false, waiting: false, sent: None, pos };
                 let types = [self.atoms.uri_list, self.atoms.plain_utf8, self.atoms.utf8_string];
                 self.send((target.window, target.proxy), self.atoms.enter, [target.version << 24, types[0] as c_long, types[1] as c_long, types[2] as c_long]);
                 self.drag.as_mut().unwrap().target = Some(target);
             }
         }
         if let Some((_, _, _, pos)) = under {
-            self.send_position(pos);
+            self.drag.as_mut().unwrap().target.as_mut().unwrap().pos = pos;
+            self.send_position();
         }
         self.flush();
         under.is_some()
@@ -175,16 +188,18 @@ impl X11Dnd {
 
     /// The button was let go: drop on the window under the pointer if it said it takes the files.
     pub fn release(&mut self) {
-        let Some(drag) = &mut self.drag else { return };
-        if drag.target.as_ref().is_some_and(|t| t.waiting) {
-            drag.release_pending = true;
-            return;
-        }
+        let Some(drag) = self.drag.as_mut().filter(|d| d.released.is_none()) else { return };
+        drag.released = Some(Instant::now());
+        self.move_image(false);
         self.finish_release();
     }
 
-    /// The drag was called off (Escape): the target is told and nothing is dropped.
+    /// The drag was called off (Escape): the target is told and nothing is dropped. Files already
+    /// let go are left to their target.
     pub fn cancel(&mut self) {
+        if self.drag.as_ref().is_none_or(|d| d.released.is_some()) {
+            return;
+        }
         if let Some(target) = self.drag.as_mut().and_then(|d| d.target.take()) {
             self.send((target.window, target.proxy), self.atoms.leave, [0; 4]);
         }
@@ -218,7 +233,10 @@ impl X11Dnd {
                 }
             }
         }
-        if self.drag.as_ref().and_then(|d| d.dropped).is_some_and(|t| t.elapsed() > FINISH_WAIT) {
+        if self.drag.as_ref().and_then(|d| d.released).is_some_and(|t| t.elapsed() > FINISH_WAIT) {
+            if let Some(target) = self.drag.as_mut().filter(|d| !d.dropped).and_then(|d| d.target.take()) {
+                self.send((target.window, target.proxy), self.atoms.leave, [0; 4]);
+            }
             self.end_drag();
         }
         self.flush();
@@ -232,10 +250,10 @@ impl X11Dnd {
             let Some(target) = drag.target.as_mut().filter(|t| t.window == from) else { return };
             target.waiting = false;
             target.accepted = msg.data.get_long(1) & 1 == 1;
-            if drag.release_pending {
+            if drag.released.is_some() && !drag.dropped {
                 self.finish_release();
             }
-        } else if msg.message_type == self.atoms.finished && drag.dropped.is_some() {
+        } else if msg.message_type == self.atoms.finished && drag.dropped && drag.target.as_ref().is_some_and(|t| t.window == from) {
             self.end_drag();
         }
     }
@@ -274,16 +292,20 @@ impl X11Dnd {
         }
     }
 
+    /// Drops on the target once it has answered for the spot the button was let go at.
     fn finish_release(&mut self) {
-        self.move_image(false);
+        self.send_position();
         let Some(drag) = &mut self.drag else { return };
-        drag.release_pending = false;
+        if drag.target.as_ref().is_some_and(|t| t.waiting) {
+            self.flush();
+            return;
+        }
         match drag.target.take() {
             Some(target) if target.accepted => {
                 self.send((target.window, target.proxy), self.atoms.drop, [0, xlib::CurrentTime as c_long, 0, 0]);
                 let drag = self.drag.as_mut().unwrap();
                 drag.target = Some(target);
-                drag.dropped = Some(Instant::now());
+                drag.dropped = true;
             }
             Some(target) => {
                 self.send((target.window, target.proxy), self.atoms.leave, [0; 4]);
@@ -295,8 +317,9 @@ impl X11Dnd {
     }
 
     /// Tells the target where the pointer is, once it has answered the last such message.
-    fn send_position(&mut self, (x, y): (c_int, c_int)) {
+    fn send_position(&mut self) {
         let Some(target) = self.drag.as_mut().and_then(|d| d.target.as_mut()) else { return };
+        let (x, y) = target.pos;
         if target.waiting || target.sent == Some((x, y)) {
             return;
         }
@@ -311,7 +334,7 @@ impl X11Dnd {
     /// four words after the source window.
     fn send(&self, (window, to): (Window, Window), kind: Atom, data: [c_long; 4]) {
         // SAFETY: a client message to a window the server named; a vanished one only makes the
-        // server report an error, which Xlib's default handler prints for BadWindow
+        // server report an error, which the hook set in `new` swallows
         unsafe {
             let mut event: xlib::XEvent = std::mem::zeroed();
             let mut msg = xlib::XClientMessageEvent {
@@ -469,6 +492,7 @@ impl Drop for X11Dnd {
         unsafe {
             (self.xlib.XDestroyWindow)(self.display, self.source);
             (self.xlib.XCloseDisplay)(self.display);
+            CONNECTION.store(ptr::null_mut(), Ordering::Relaxed);
         }
     }
 }

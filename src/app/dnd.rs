@@ -110,7 +110,13 @@ impl SkiApp {
 
     /// Follow the pointer, draw the chip and the highlighted target, and carry out the drop.
     pub(super) fn update_item_drag(&mut self, ctx: &egui::Context) {
-        let Some(dnd) = &mut self.dnd else { return };
+        let Some(dnd) = &mut self.dnd else {
+            // A dialog or menu that opened ended the drag
+            if let Some(x11) = &mut self.x11_dnd {
+                x11.cancel();
+            }
+            return;
+        };
         let (pos, down, released, modifiers, escape) = ctx.input(|i| {
             let button = egui::PointerButton::Primary;
             (i.pointer.latest_pos(), i.pointer.button_down(button), i.pointer.button_released(button), i.modifiers, i.key_pressed(egui::Key::Escape))
