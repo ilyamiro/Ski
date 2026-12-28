@@ -15,6 +15,7 @@ mod thumbs;
 mod ui;
 mod wayland_dnd;
 mod wayland_parent;
+mod x11_dnd;
 mod x11_parent;
 
 use std::env;
@@ -188,6 +189,9 @@ fn open_window(mut request: instance::Request) -> eframe::Result {
             }
             // The file dialog takes no drags, but its text clipboard goes through this too
             app.wl_dnd = wayland_dnd::WaylandDnd::new(cc, &cc.egui_ctx);
+            if app.wl_dnd.is_none() {
+                app.x11_dnd = x11_dnd::X11Dnd::new(cc);
+            }
             request.shown();
             Ok(Box::new(app))
         }),

@@ -42,7 +42,7 @@ const OWN_MIME: &str = "application/x-ski-drag";
 const OWN_TEXT_MIME: &str = "application/x-ski-text";
 /// Text types other programs offer, the most precise first.
 const TEXT_MIMES: [&str; 5] = [PLAIN_TEXT, "UTF8_STRING", "text/plain", "STRING", "TEXT"];
-const ICON_SIZE: i32 = 64;
+pub(crate) const ICON_SIZE: i32 = 64;
 /// The evdev code of Escape, which some compositors take to call a drag off.
 const KEY_ESC: u32 = 1;
 /// A drag let go over this window that nothing in it takes leaves the window just before it is
@@ -585,7 +585,7 @@ impl Canvas {
 
 /// Premultiplied Argb8888 pixels: a card per file with its type icon, up to three stacked like a
 /// pile, and a badge with the number of files when there is more than one.
-fn render_icon(size: usize, scale: f32, count: usize, style: &IconStyle) -> Vec<u8> {
+pub(crate) fn render_icon(size: usize, scale: f32, count: usize, style: &IconStyle) -> Vec<u8> {
     let mut canvas = Canvas { size, px: vec![[0.0; 4]; size * size] };
     let symbols = ab_glyph::FontRef::try_from_slice(crate::ui::icons::FONT_DATA).ok();
     let sans = ab_glyph::FontRef::try_from_slice(include_bytes!("../assets/fonts/AdwaitaSans-Regular.ttf")).ok();

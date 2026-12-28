@@ -117,6 +117,11 @@ impl SkiApp {
         });
         let Some(pos) = pos.filter(|_| (down || released) && !escape) else {
             self.dnd = None;
+            if let Some(x11) = &mut self.x11_dnd {
+                // Let go over another window egui no longer knows where the pointer is: it is the
+                // drop there all the same
+                if released && !escape { x11.release() } else { x11.cancel() }
+            }
             return;
         };
         if !dnd.active && pos.distance(dnd.start) >= START_DISTANCE {
@@ -130,18 +135,36 @@ impl SkiApp {
         // As in Nautilus the compositor carries the drag, so it goes over any window and its
         // picture is never cut off at the window's edge; drops back on this window come in as
         // any other window's do (`update_system_dnd`)
+        let argb = |c: egui::Color32| 0xFF << 24 | (c.r() as u32) << 16 | (c.g() as u32) << 8 | c.b() as u32;
+        let style = || crate::wayland_dnd::IconStyle {
+            card: argb(self.theme.surface2),
+            badge: argb(self.theme.mauve),
+            badge_text: argb(self.theme.base),
+            icons: looks.iter().map(|i| material::item_icon_animated(i, &self.theme, 0.0)).map(|(glyph, color)| (glyph, argb(color))).collect(),
+            scale: ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0).ceil().max(1.0) as i32,
+        };
         if self.wl_dnd.is_some() {
-            let argb = |c: egui::Color32| 0xFF << 24 | (c.r() as u32) << 16 | (c.g() as u32) << 8 | c.b() as u32;
-            let style = crate::wayland_dnd::IconStyle {
-                card: argb(self.theme.surface2),
-                badge: argb(self.theme.mauve),
-                badge_text: argb(self.theme.base),
-                icons: looks.iter().map(|i| material::item_icon_animated(i, &self.theme, 0.0)).map(|(glyph, color)| (glyph, argb(color))).collect(),
-                scale: ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0).ceil().max(1.0) as i32,
-            };
+            let style = style();
             if let Some(wl) = &mut self.wl_dnd && wl.start_drag(&items, style) {
                 self.dnd = None;
                 self.release_pointer = true;
+                return;
+            }
+        }
+        // On X11 the drag goes on over other programs' windows too (x11_dnd.rs); over them the
+        // drop is theirs
+        if let Some(style) = self.x11_dnd.is_some().then(style)
+            && let Some(x11) = &mut self.x11_dnd
+        {
+            let elsewhere = x11.update(&items, &style);
+            if released {
+                x11.release();
+            }
+            if elsewhere {
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                if released {
+                    self.dnd = None;
+                }
                 return;
             }
         }

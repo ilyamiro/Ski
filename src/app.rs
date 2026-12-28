@@ -599,6 +599,8 @@ pub struct SkiApp {
     arrivals: Option<dnd::Arrivals>,
     /// Drags to and from other windows, and the text clipboard, where the platform allows (see wayland_dnd.rs).
     pub(crate) wl_dnd: Option<crate::wayland_dnd::WaylandDnd>,
+    /// Drags out of the window on X11, where winit cannot start one.
+    pub(crate) x11_dnd: Option<crate::x11_dnd::X11Dnd>,
     /// The compositor took over a drag, so the button press that began it will never be released here.
     release_pointer: bool,
     drop_zones: Vec<dnd::DropZone>,
@@ -810,6 +812,7 @@ impl SkiApp {
             drop_zones: Vec::new(),
             dnd_view: egui::Rect::NOTHING,
             wl_dnd: None,
+            x11_dnd: None,
             release_pointer: false,
             error_message: None,
             theme: faded,
@@ -2852,6 +2855,11 @@ impl eframe::App for SkiApp {
         self.render_settings_window(&ctx);
         self.render_drop_overlay(&ctx);
         self.update_system_dnd(&ctx);
+        if let Some(x11) = &mut self.x11_dnd
+            && x11.poll()
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
         self.update_item_drag(&ctx);
         Self::window_resize_edges(&ctx);
         self.copy_text_out(&ctx);
@@ -2897,7 +2905,9 @@ impl SkiApp {
         if viewport.maximized == Some(true) || viewport.fullscreen == Some(true) {
             return;
         }
-        let Some(pos) = pos else { return };
+        // The edges are a band inside the window; a drag carried over other windows (x11_dnd.rs)
+        // still reports the pointer out there
+        let Some(pos) = pos.filter(|p| screen.contains(*p)) else { return };
         let (west, east) = (pos.x < screen.left() + EDGE, pos.x > screen.right() - EDGE);
         let (north, south) = (pos.y < screen.top() + EDGE, pos.y > screen.bottom() - EDGE);
         let (dir, cursor) = match (north, south, west, east) {
