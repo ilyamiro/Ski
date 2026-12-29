@@ -70,6 +70,8 @@ impl SkiApp {
                 resp
             });
         cancelled |= scrim.inner.clicked();
+        // Not scaled, only faded out with the card
+        material::popout(ctx, scrim.response.layer_id, screen.center(), 1.0, true);
 
         let width = (screen.width() - 32.0).clamp(260.0, CARD_WIDTH);
         let height = (screen.height() - 48.0).clamp(320.0, CARD_HEIGHT);
@@ -192,6 +194,7 @@ impl SkiApp {
                         });
                     });
             });
+        material::popout(ctx, card.response.layer_id, card.response.rect.center(), 0.92, true);
         // Tab and the arrow keys stay in the card
         ctx.memory_mut(|m| m.set_modal_layer(card.response.layer_id));
         ctx.move_to_top(card.response.layer_id);

@@ -156,6 +156,7 @@ impl SkiApp {
         if to >= self.tabs.len() || to == self.active_tab {
             return;
         }
+        self.motion.go(if to > self.active_tab { 1.0 } else { -1.0 });
         let state = self.take_tab_state();
         self.tabs[self.active_tab].saved = Some(state);
         self.active_tab = to;
@@ -343,7 +344,7 @@ impl SkiApp {
     pub(super) fn render_tab_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let theme = self.theme;
-        let t = material::animate(&ctx, egui::Id::unique("tab_bar_anim"), self.tabs.len() > 1);
+        let t = material::animate_for(&ctx, egui::Id::unique("tab_bar_anim"), self.tabs.len() > 1, material::GLIDE);
         if t <= 0.001 {
             return;
         }
@@ -353,13 +354,15 @@ impl SkiApp {
             let plus_w = TAB_HEIGHT + 4.0;
             let strip = egui::Rect::from_min_max(row.min, egui::pos2(row.right() - plus_w, row.bottom()));
             let count = self.tabs.len();
-            let width = ((strip.width() - 4.0 * (count as f32 - 1.0)) / count as f32).clamp(TAB_MIN_W, TAB_MAX_W);
+            // Where a tab stands, and with how many, glides; its place in the window follows from that,
+            // so the tabs never lag behind the window's edge
+            let among = material::animate_value(&ctx, ui.make_persistent_id("tab_count"), count as f32, material::GLIDE).max(1.0);
+            let width = ((strip.width() - 4.0 * (among - 1.0)) / among).clamp(TAB_MIN_W, TAB_MAX_W);
 
             let mut switch_to = None;
             let mut close = None;
             let mut drag_to: Option<(usize, usize)> = None;
             let mut rects = Vec::with_capacity(count);
-            let mut x = strip.left();
             let top = row.center().y - TAB_HEIGHT / 2.0;
             let active = self.active_tab;
             let entering = self.tab_enter.take();
@@ -369,11 +372,12 @@ impl SkiApp {
                 if entering == Some(id) {
                     material::reset_anim(&ctx, grow_id, 0.0);
                 }
-                let grow = material::animate_value(&ctx, grow_id, 1.0, material::ANIM);
-                let w = width * grow;
-                let rect = egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(w, TAB_HEIGHT));
-                x += w + 4.0 * grow;
-                rects.push(rect);
+                let grow = material::animate_value(&ctx, grow_id, 1.0, material::GLIDE).clamp(0.0, 1.0);
+                let at = material::animate_value(&ctx, grow_id.with("at"), idx as f32, material::GLIDE);
+                let place = |at: f32| egui::Rect::from_min_size(egui::pos2(strip.left() + at * (width + 4.0), top), egui::vec2(width * grow, TAB_HEIGHT));
+                // Dragging goes by where the tabs will stand, not by where they are passing
+                rects.push(place(idx as f32));
+                let rect = place(at);
                 if rect.right() > strip.right() + 1.0 {
                     continue;
                 }
@@ -384,9 +388,8 @@ impl SkiApp {
                 let resp = ui.interact(rect, tab_id, egui::Sense::click_and_drag());
                 let fx = material::fx(ui, tab_id, &resp, true, &material::FxSpec::ROW);
                 let on = material::animate(&ctx, tab_id.with("on"), idx == active);
-                let base = material::selectable_bg(&theme, &fx, on);
-                let rounded = egui::CornerRadius::same(material::radius_md());
-                material::paint_fill(ui.painter(), rect, rounded, base, &fx);
+                let grown = material::animate_value(&ctx, tab_id.with("grow"), if idx == active { 1.0 } else { 0.7 }, material::GLIDE).min(1.0);
+                material::paint_selection(ui.painter(), rect, grown, &theme, &fx, on);
 
                 let color = material::lerp_color(material::lerp_color(theme.subtext0, theme.text, fx.hover), theme.mauve, on);
                 material::paint_icon(ui.painter(), egui::pos2(rect.left() + 16.0, rect.center().y), icon, material::ICON_SM, color);
