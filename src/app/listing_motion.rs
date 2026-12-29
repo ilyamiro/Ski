@@ -18,7 +18,7 @@ const FADE: f64 = 0.16;
 const STAGGER: f64 = 0.005;
 const STAGGER_ROWS: usize = 10;
 /// How far a folder comes in from the side, or from below when it is not beside the last one.
-const SLIDE: f32 = 36.0;
+const SLIDE: f32 = 14.0;
 const RISE: f32 = 16.0;
 /// How far a file comes in when the order changes.
 const NUDGE: f32 = 20.0;
