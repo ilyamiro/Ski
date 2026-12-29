@@ -4,7 +4,7 @@
 //! browsers use for "Show in folder". Each dialog request runs `ski --chooser …` in a window of
 //! its own and reads the choice from its stdout (see `chooser.rs`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -137,7 +137,7 @@ impl Request {
 }
 
 /// Runs the dialog and returns the chosen URIs, or `None` when it was cancelled.
-fn run_dialog(mode: &str, title: &str, parent: &str, app_id: &str, options: &Options, running: &Running) -> Result<Option<Outcome>, String> {
+fn run_dialog(exe: &Path, mode: &str, title: &str, parent: &str, app_id: &str, options: &Options, running: &Running) -> Result<Option<Outcome>, String> {
     let mut args: Vec<String> = vec!["--chooser".into(), "--mode".into(), mode.into()];
     if options.multiple == Some(true) {
         args.push("--multiple".into());
@@ -177,7 +177,6 @@ fn run_dialog(mode: &str, title: &str, parent: &str, app_id: &str, options: &Opt
     filter_args(options, &mut args);
     choice_args(options, &mut args);
 
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let child = Command::new(exe)
         .args(&args)
         .stdin(Stdio::null())
@@ -206,7 +205,7 @@ fn run_dialog(mode: &str, title: &str, parent: &str, app_id: &str, options: &Opt
     Ok((output.status.success() && !outcome.uris.is_empty()).then_some(outcome))
 }
 
-async fn respond(server: &zbus::ObjectServer, handle: ObjectPath<'_>, mode: &'static str, app_id: String, title: String, parent: String, options: Options) -> (u32, Results) {
+async fn respond(exe: &Path, server: &zbus::ObjectServer, handle: ObjectPath<'_>, mode: &'static str, app_id: String, title: String, parent: String, options: Options) -> (u32, Results) {
     let running = Arc::new(Running::default());
     let handle = OwnedObjectPath::from(handle);
     // Without the request object the dialog still works, it just cannot be withdrawn
@@ -215,7 +214,8 @@ async fn respond(server: &zbus::ObjectServer, handle: ObjectPath<'_>, mode: &'st
     // The dialog can stay open for minutes; keep the connection's executor free meanwhile
     let answer = {
         let running = running.clone();
-        ::blocking::unblock(move || run_dialog(mode, &title, &parent, &app_id, &options, &running)).await
+        let exe = exe.to_owned();
+        ::blocking::unblock(move || run_dialog(&exe, mode, &title, &parent, &app_id, &options, &running)).await
     };
     if exported {
         let _ = server.remove::<Request, _>(&handle).await;
@@ -237,7 +237,9 @@ async fn respond(server: &zbus::ObjectServer, handle: ObjectPath<'_>, mode: &'st
     }
 }
 
-struct FileChooser;
+struct FileChooser {
+    exe: PathBuf,
+}
 
 #[interface(name = "org.freedesktop.impl.portal.FileChooser")]
 impl FileChooser {
@@ -251,7 +253,7 @@ impl FileChooser {
         options: Options,
     ) -> (u32, Results) {
         let mode = if options.directory == Some(true) { "folder" } else { "open" };
-        respond(server, handle, mode, app_id.to_owned(), title.to_owned(), parent_window.to_owned(), options).await
+        respond(&self.exe, server, handle, mode, app_id.to_owned(), title.to_owned(), parent_window.to_owned(), options).await
     }
 
     async fn save_file(
@@ -263,7 +265,7 @@ impl FileChooser {
         title: &str,
         options: Options,
     ) -> (u32, Results) {
-        respond(server, handle, "save", app_id.to_owned(), title.to_owned(), parent_window.to_owned(), options).await
+        respond(&self.exe, server, handle, "save", app_id.to_owned(), title.to_owned(), parent_window.to_owned(), options).await
     }
 
     async fn save_files(
@@ -275,7 +277,7 @@ impl FileChooser {
         title: &str,
         options: Options,
     ) -> (u32, Results) {
-        respond(server, handle, "save-files", app_id.to_owned(), title.to_owned(), parent_window.to_owned(), options).await
+        respond(&self.exe, server, handle, "save-files", app_id.to_owned(), title.to_owned(), parent_window.to_owned(), options).await
     }
 
     #[zbus(property, name = "version")]
@@ -284,17 +286,18 @@ impl FileChooser {
     }
 }
 
-struct FileManager;
+struct FileManager {
+    exe: PathBuf,
+}
 
 impl FileManager {
-    fn show(uris: &[String]) {
-        let Ok(exe) = std::env::current_exe() else { return };
+    fn show(&self, uris: &[String]) {
         // Server addresses are handed on as they are; the new window connects to them
         let targets = uris.iter().filter_map(|u| {
             crate::chooser::from_uri(u).map(PathBuf::into_os_string).or_else(|| crate::fs::network::Address::looks_like(u).then(|| u.into()))
         });
         for target in targets {
-            let _ = Command::new(&exe).arg(target).stdin(Stdio::null()).spawn();
+            let _ = Command::new(&self.exe).arg(target).stdin(Stdio::null()).spawn();
         }
     }
 }
@@ -302,24 +305,27 @@ impl FileManager {
 #[interface(name = "org.freedesktop.FileManager1")]
 impl FileManager {
     fn show_folders(&self, uris: Vec<String>, _startup_id: &str) {
-        Self::show(&uris);
+        self.show(&uris);
     }
 
     /// Opens the folder that holds each item and selects the item.
     fn show_items(&self, uris: Vec<String>, _startup_id: &str) {
-        Self::show(&uris);
+        self.show(&uris);
     }
 
     fn show_item_properties(&self, uris: Vec<String>, _startup_id: &str) {
-        Self::show(&uris);
+        self.show(&uris);
     }
 }
 
 pub fn serve() -> Result<(), String> {
+    // After an atomic upgrade Linux reports the old executable as "... (deleted)".
+    // Keep the launch path from startup so new requests run the replacement.
+    let exe = std::env::current_exe().map_err(|e| format!("could not locate Ski: {e}"))?;
     let connection = zblocking::connection::Builder::session()
         .and_then(|b| b.name(PORTAL_NAME))
-        .and_then(|b| b.serve_at("/org/freedesktop/portal/desktop", FileChooser))
-        .and_then(|b| b.serve_at("/org/freedesktop/FileManager1", FileManager))
+        .and_then(|b| b.serve_at("/org/freedesktop/portal/desktop", FileChooser { exe: exe.clone() }))
+        .and_then(|b| b.serve_at("/org/freedesktop/FileManager1", FileManager { exe }))
         .and_then(|b| b.build())
         .map_err(|e| format!("could not claim {PORTAL_NAME}: {e}"))?;
     // Another file manager may already own this name; the portal works without it
