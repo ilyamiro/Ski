@@ -28,10 +28,11 @@ pub enum Language {
     Ukrainian,
     Chinese,
     Polish,
+    Portuguese,
 }
 
 impl Language {
-    pub const ALL: [Language; 10] = [
+    pub const ALL: [Language; 11] = [
         Language::English,
         Language::Russian,
         Language::German,
@@ -42,6 +43,7 @@ impl Language {
         Language::Ukrainian,
         Language::Chinese,
         Language::Polish,
+        Language::Portuguese,
     ];
 
     pub fn code(self) -> &'static str {
@@ -56,6 +58,7 @@ impl Language {
             Language::Ukrainian => "uk",
             Language::Chinese => "zh",
             Language::Polish => "pl",
+            Language::Portuguese => "pt",
         }
     }
 
@@ -72,6 +75,7 @@ impl Language {
             Language::Ukrainian => "Українська",
             Language::Chinese => "简体中文",
             Language::Polish => "Polski",
+            Language::Portuguese => "Português (Brasil)",
         }
     }
 
@@ -98,6 +102,7 @@ impl Language {
             Language::Ukrainian => include_str!("uk.json"),
             Language::Chinese => include_str!("zh.json"),
             Language::Polish => include_str!("pl.json"),
+            Language::Portuguese => include_str!("pt.json"),
         }
     }
 
@@ -122,7 +127,7 @@ impl Language {
     fn plural_form(self, n: usize) -> usize {
         match self {
             Language::English | Language::German | Language::Spanish | Language::Danish => usize::from(n != 1),
-            Language::French => usize::from(n > 1),
+            Language::French | Language::Portuguese => usize::from(n > 1),
             Language::Vietnamese | Language::Chinese => 0,
             Language::Russian | Language::Ukrainian | Language::Polish => {
                 if n % 10 == 1 && n % 100 != 11 && (self != Language::Polish || n == 1) {
@@ -383,5 +388,9 @@ mod tests {
         assert_eq!(Language::Polish.plural_form(22), 1);
         assert_eq!(Language::Polish.plural_form(21), 2);
         assert_eq!(Language::from_code("zh_CN.UTF-8"), Some(Language::Chinese));
+        assert_eq!(Language::Portuguese.plural_form(0), 0);
+        assert_eq!(Language::Portuguese.plural_form(1), 0);
+        assert_eq!(Language::Portuguese.plural_form(2), 1);
+        assert_eq!(Language::from_code("pt_BR.UTF-8"), Some(Language::Portuguese));
     }
 }
