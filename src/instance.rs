@@ -11,7 +11,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 /// The activation tokens a launcher passes so the new window may take the focus.
@@ -138,6 +138,17 @@ fn send(path: &Path, request: &Request) -> Option<u8> {
         Ok(1) => answer[0],
         _ => BUSY,
     })
+}
+
+/// The path Ski was started from. `main` looks it up first thing: once an upgrade replaces the
+/// binary, Linux reports the old one as "… (deleted)", while this path runs the new one.
+pub fn exe() -> std::io::Result<&'static Path> {
+    static EXE: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(exe) = EXE.get() {
+        return Ok(exe);
+    }
+    let exe = std::env::current_exe()?;
+    Ok(EXE.get_or_init(|| exe))
 }
 
 /// Start `ski --resident` in a session of its own, so it outlives the terminal or launcher.

@@ -24,6 +24,7 @@ use app::SkiApp;
 use ui::theme::SerpantinumTheme;
 
 fn main() -> eframe::Result {
+    let _ = instance::exe();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "--portal") {
         if let Err(err) = portal::serve() {
