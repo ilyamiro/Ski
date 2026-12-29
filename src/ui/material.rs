@@ -257,6 +257,26 @@ pub fn fx(ui: &egui::Ui, id: egui::Id, resp: &egui::Response, enabled: bool, spe
     Fx { hover, press, scale, flash, focus }
 }
 
+fn icon_lift_id(path: &std::path::Path) -> egui::Id {
+    egui::Id::unique(("icon_lift", path))
+}
+
+/// Springs the icon of a file on screen.
+pub fn pulse_icon(ctx: &egui::Context, path: &std::path::Path) {
+    push(ctx, icon_lift_id(path), 5.0);
+}
+
+/// Size (1 at rest) of a file's icon: it rises to the pointer and gives under a press.
+fn icon_lift(ctx: &egui::Context, item: &FileItem, resp: &egui::Response) -> f32 {
+    let target = match () {
+        _ if !animations_enabled() => 1.0,
+        _ if resp.is_pointer_button_down_on() => 0.9,
+        _ if resp.hovered() => 1.08,
+        _ => 1.0,
+    };
+    animate_value(ctx, icon_lift_id(&item.path), target, BOUNCE)
+}
+
 fn flash_color(flash: f32) -> Color32 {
     Color32::from_white_alpha((flash * 255.0 * 0.48).round() as u8)
 }
@@ -1205,7 +1225,7 @@ pub fn list_header(
                 ui.painter(),
                 Pos2::new(text_rect.right() + 13.0, cell.center().y),
                 arrow,
-                ICON_XS,
+                ICON_XS * icon_swap(ui.ctx(), resp.id, arrow),
                 theme.mauve.gamma_multiply(active_t),
             );
         }
@@ -1252,6 +1272,7 @@ pub fn list_header(
 
 /// One row of the list view. Columns drop out as the row gets narrower.
 /// `path_hint` replaces size/date (used by search results to show where the file lives).
+/// `tinted` is false while the tint of the selection is drawn elsewhere, on its way between rows.
 #[allow(clippy::too_many_arguments)]
 pub fn file_row(
     ui: &mut egui::Ui,
@@ -1259,6 +1280,7 @@ pub fn file_row(
     item: &FileItem,
     theme: &SerpantinumTheme,
     selected: bool,
+    tinted: bool,
     cut: bool,
     should_scroll: bool,
     thumb: Option<&egui::TextureHandle>,
@@ -1276,7 +1298,7 @@ pub fn file_row(
     let r = scaled(rect, fx.scale);
 
     let bg = lerp_color(
-        selectable_bg(theme, &fx, sel_t),
+        selectable_bg(theme, &fx, if tinted { sel_t } else { 0.0 }),
         theme.with_alpha(theme.peach, 28),
         cut_t * (1.0 - sel_t * 0.5),
     );
@@ -1287,20 +1309,23 @@ pub fn file_row(
     let icon_size = (row_height * 0.52).round().clamp(16.0, 24.0);
     let k = icon_size / 24.0;
     let icon_center = Pos2::new(r.left() + ROW_ICON_X, r.center().y);
-    if thumb_t < 0.99 {
-        let (glyph, color) = item_icon_animated(item, theme, sel_t);
-        paint_item_icon(ui.painter(), item, icon_center, icon_size, (glyph, color), fade * (1.0 - thumb_t));
-    }
-    if let Some(tex) = thumb {
-        ui.scope(|ui| {
-            ui.set_opacity(ui.opacity() * fade * thumb_t);
-            paint_thumb(ui, tex, Rect::from_center_size(icon_center, Vec2::splat((row_height - 6.0).clamp(20.0, 32.0))), radius_sm());
-        });
-    }
-    if cut_t > 0.01 {
-        paint_cut_badge(ui.painter(), Pos2::new(icon_center.x + 11.0 * k, icon_center.y + 9.0 * k), 16.0 * k, cut_t, theme);
-    }
-    paint_item_badges(ui.painter(), item, Pos2::new(icon_center.x + 10.0 * k, icon_center.y - 9.0 * k), Pos2::new(icon_center.x - 10.0 * k, icon_center.y - 9.0 * k), 13.0 * k, theme, fade);
+    let lift = icon_lift(ui.ctx(), item, &response);
+    displaced(ui, Vec2::ZERO, icon_center, lift, 1.0, |ui| {
+        if thumb_t < 0.99 {
+            let (glyph, color) = item_icon_animated(item, theme, sel_t);
+            paint_item_icon(ui.painter(), item, icon_center, icon_size, (glyph, color), fade * (1.0 - thumb_t));
+        }
+        if let Some(tex) = thumb {
+            ui.scope(|ui| {
+                ui.set_opacity(ui.opacity() * fade * thumb_t);
+                paint_thumb(ui, tex, Rect::from_center_size(icon_center, Vec2::splat((row_height - 6.0).clamp(20.0, 32.0))), radius_sm());
+            });
+        }
+        if cut_t > 0.01 {
+            paint_cut_badge(ui.painter(), Pos2::new(icon_center.x + 11.0 * k, icon_center.y + 9.0 * k), 16.0 * k, cut_t, theme);
+        }
+        paint_item_badges(ui.painter(), item, Pos2::new(icon_center.x + 10.0 * k, icon_center.y - 9.0 * k), Pos2::new(icon_center.x - 10.0 * k, icon_center.y - 9.0 * k), 13.0 * k, theme, fade);
+    });
 
     let mut right = r.right() - ROW_PAD_RIGHT;
     let subtext_color = theme.subtext1.gamma_multiply(fade);
@@ -1474,6 +1499,7 @@ pub fn file_tile(
     item: &FileItem,
     theme: &SerpantinumTheme,
     selected: bool,
+    tinted: bool,
     cut: bool,
     should_scroll: bool,
     thumb: Option<&egui::TextureHandle>,
@@ -1493,7 +1519,7 @@ pub fn file_tile(
     let r = scaled(rect, fx.scale);
 
     let bg = lerp_color(
-        selectable_bg(theme, &fx, sel_t),
+        selectable_bg(theme, &fx, if tinted { sel_t } else { 0.0 }),
         theme.with_alpha(theme.peach, 28),
         cut_t * (1.0 - sel_t * 0.5),
     );
@@ -1503,29 +1529,33 @@ pub fn file_tile(
     // Anchor layout positions to `rect` so multi-line text baselines stay rock-steady during hover/press scaling
     let picture = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + pic_sz * 0.5 + 12.0), Vec2::splat(pic_sz));
     let scaled_picture = scaled(picture, fx.scale);
-    if thumb_t < 0.99 {
-        let (glyph, color) = item_icon_animated(item, theme, sel_t);
-        paint_item_icon(ui.painter(), item, picture.center(), icon_sz * fx.scale, (glyph, color), fade * (1.0 - thumb_t));
-    }
-    if let Some(tex) = thumb {
-        ui.scope(|ui| {
-            ui.set_opacity(ui.opacity() * fade * thumb_t);
-            paint_thumb(ui, tex, scaled_picture, radius_sm());
-        });
-    }
-    if cut_t > 0.01 {
-        paint_cut_badge(ui.painter(), Pos2::new(picture.right() - 6.0, picture.bottom() - 6.0), 22.0, cut_t, theme);
-    }
-    let badge = (pic_sz * 0.22).clamp(14.0, 22.0);
-    paint_item_badges(
-        ui.painter(),
-        item,
-        Pos2::new(picture.right() - badge * 0.4, picture.top() + badge * 0.4),
-        Pos2::new(picture.left() + badge * 0.4, picture.top() + badge * 0.4),
-        badge,
-        theme,
-        fade,
-    );
+    // The picture is large, so it moves by half as much as the icon of a row
+    let lift = 1.0 + (icon_lift(ui.ctx(), item, &response) - 1.0) * 0.5;
+    displaced(ui, Vec2::ZERO, picture.center(), lift, 1.0, |ui| {
+        if thumb_t < 0.99 {
+            let (glyph, color) = item_icon_animated(item, theme, sel_t);
+            paint_item_icon(ui.painter(), item, picture.center(), icon_sz * fx.scale, (glyph, color), fade * (1.0 - thumb_t));
+        }
+        if let Some(tex) = thumb {
+            ui.scope(|ui| {
+                ui.set_opacity(ui.opacity() * fade * thumb_t);
+                paint_thumb(ui, tex, scaled_picture, radius_sm());
+            });
+        }
+        if cut_t > 0.01 {
+            paint_cut_badge(ui.painter(), Pos2::new(picture.right() - 6.0, picture.bottom() - 6.0), 22.0, cut_t, theme);
+        }
+        let badge = (pic_sz * 0.22).clamp(14.0, 22.0);
+        paint_item_badges(
+            ui.painter(),
+            item,
+            Pos2::new(picture.right() - badge * 0.4, picture.top() + badge * 0.4),
+            Pos2::new(picture.left() + badge * 0.4, picture.top() + badge * 0.4),
+            badge,
+            theme,
+            fade,
+        );
+    });
 
     // Names wrap over the configured lines and are centered under the picture, like Nautilus.
     // With halign Center the galley is centered on x = 0, so it is painted at the cell's center.
@@ -2032,6 +2062,33 @@ pub fn choice_row_with(
     };
     let fill = (!inline).then_some(seg_rect.width());
     ui.scope_builder(egui::UiBuilder::new().max_rect(seg_rect), |ui| segmented_sized(ui, id, options, selected, theme, Some(rect), fill, glyphs)).inner
+}
+
+/// Shows `add` in a space that glides to its height when that changes, instead of jumping.
+pub fn gliding_height<R>(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    if !animations_enabled() {
+        return add(ui);
+    }
+    let (id, ctx) = (egui::Id::unique(id), ui.ctx().clone());
+    let pass = ctx.cumulative_pass_nr();
+    let space = ui.available_rect_before_wrap();
+    // What it held when it was last open says nothing about now
+    let last = ctx.data(|d| d.get_temp::<(f32, u64)>(id)).filter(|(_, seen)| pass <= seen + 2).map(|(h, _)| h);
+    let shown = last.map(|h| animate_value(&ctx, id.with("glide"), h, GLIDE));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(space));
+    if let Some(shown) = shown {
+        // A little is left for outlines
+        let clip = ui.clip_rect();
+        child.set_clip_rect(clip.with_max_y(clip.bottom().min(space.top() + shown + 4.0)));
+    }
+    let result = add(&mut child);
+    let height = child.min_rect().height();
+    ctx.data_mut(|d| d.insert_temp(id, (height, pass)));
+    if last != Some(height) {
+        ctx.request_repaint();
+    }
+    ui.allocate_rect(Rect::from_min_size(space.min, Vec2::new(space.width(), shown.unwrap_or(height))), egui::Sense::hover());
+    result
 }
 
 /// Smoothly expands and collapses a vertical block of widgets when `open` toggles.

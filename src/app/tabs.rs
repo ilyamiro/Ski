@@ -112,6 +112,7 @@ impl SkiApp {
     /// Show a parked tab: its listing is shown as it is (the monitor kept it current) and read again
     /// in the background only if it may have missed something. A tab with no listing is read now.
     fn put_tab_state(&mut self, state: TabState) {
+        self.landing = None;
         self.current_path = state.current_path;
         self.back_history = state.back_history;
         self.forward_history = state.forward_history;

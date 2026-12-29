@@ -143,6 +143,7 @@ impl SkiApp {
                 }
             }
             let landed_on_folder = self.selected_index.and_then(|i| self.items.get(i)).is_some_and(|i| i.is_dir);
+            material::reset_anim(&ctx, egui::Id::unique("ql_step"), if landed_on_folder { 0.0 } else { step as f32 });
             if landed_on_folder {
                 // Nothing to show past the last file: stay where the preview was
                 self.selected_index = before;
@@ -163,6 +164,22 @@ impl SkiApp {
         ui.label(egui::RichText::new(summary).size(material::FONT_CAPTION).color(theme.subtext1));
         ui.add_space(4.0);
 
+        // The next file comes in from the side it lies on
+        let left = material::animate_value(&ctx, egui::Id::unique("ql_step"), 0.0, material::GLIDE);
+        let copy = material::displaced(ui, egui::vec2(0.0, left * 14.0), egui::Pos2::ZERO, 1.0, 1.0 - left.abs().min(1.0), |ui| self.quick_look_body(ui, item, preview));
+        ui.label(egui::RichText::new(tr("Space or Esc to close · ↑ ↓ to browse")).size(material::FONT_CAPTION).color(theme.subtext0));
+
+        if let Some(text) = copy {
+            ctx.copy_text(text);
+            self.set_toast(tr("Copied to clipboard"));
+        }
+        close
+    }
+
+    /// The preview itself; returns the text to copy when that was asked for.
+    fn quick_look_body(&mut self, ui: &mut egui::Ui, item: &FileItem, preview: &mut Preview) -> Option<String> {
+        let ctx = ui.ctx().clone();
+        let theme = self.theme;
         let height = (ctx.content_rect().height() - 220.0).clamp(160.0, 520.0);
         let mut copy = None;
         match &mut preview.body {
@@ -293,13 +310,7 @@ impl SkiApp {
                 ui.painter().text(rect.center() + egui::vec2(0.0, 40.0), egui::Align2::CENTER_CENTER, tr("No preview available"), egui::FontId::proportional(material::FONT_BODY), theme.subtext1);
             }
         }
-        ui.label(egui::RichText::new(tr("Space or Esc to close · ↑ ↓ to browse")).size(material::FONT_CAPTION).color(theme.subtext0));
-
-        if let Some(text) = copy {
-            ctx.copy_text(text);
-            self.set_toast(tr("Copied to clipboard"));
-        }
-        close
+        copy
     }
 }
 

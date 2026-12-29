@@ -176,14 +176,13 @@ impl SkiApp {
         }
         let target = self.drop_target(pos, &items);
         let copy = target.as_ref().is_some_and(|(dest, _)| Self::copies(&items, dest, modifiers));
-        let theme = self.theme;
         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
         ctx.request_repaint();
 
         let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("item_drag"));
         let painter = ctx.layer_painter(layer);
         if let Some((_, rect)) = &target {
-            painter.rect_filled(*rect, egui::CornerRadius::same(material::radius_md()), theme.tint(34));
+            self.paint_drop_target(&painter, *rect);
         }
 
         let stack = self.paint_drag_stack(&painter, pos + egui::vec2(12.0, 12.0), &looks, items.len());
@@ -237,7 +236,7 @@ impl SkiApp {
             }
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("item_drag")));
             if let Some((_, Some(rect))) = &target {
-                painter.rect_filled(*rect, egui::CornerRadius::same(material::radius_md()), self.theme.tint(34));
+                self.paint_drop_target(&painter, *rect);
             }
             // Beside the compositor's picture of the files, which sits at the pointer
             if hover.own && let Some((dest, _)) = &target {
@@ -253,6 +252,14 @@ impl SkiApp {
                 self.drop_items(drop.paths, dest, copy);
             }
         }
+    }
+
+    /// The spot a drop would land on, which grows to meet the files as they come over it.
+    fn paint_drop_target(&self, painter: &egui::Painter, rect: egui::Rect) {
+        let id = egui::Id::unique("drop_target").with((rect.min.x.round() as i32, rect.min.y.round() as i32));
+        let t = material::animate_from(painter.ctx(), id, 0.0, 1.0, material::BOUNCE);
+        let spot = rect.expand2(rect.size().min(egui::Vec2::splat(120.0)) * 0.05 * (t - 1.0));
+        painter.rect_filled(spot, egui::CornerRadius::same(material::radius_md()), self.theme.tint((34.0 * t.clamp(0.0, 1.0)) as u8));
     }
 
     /// The pill beside the dragged files that says what letting go does, its left end at `anchor`.
@@ -319,6 +326,7 @@ impl SkiApp {
     }
 
     fn drop_items(&mut self, items: Vec<PathBuf>, dest: PathBuf, copy: bool) {
+        self.motion.pulse(&dest);
         if dest == self.current_path && !trash::is_trash_folder(&dest) {
             let paths = items.iter().filter_map(|p| p.file_name()).map(|n| dest.join(n)).collect();
             let shown = self.selected_paths().into_iter().collect();
