@@ -3072,7 +3072,6 @@ impl SkiApp {
                         self.render_title(ui, title_rect, &title_resp);
                     }
                 });
-                material::paint_field_outline(ui.painter(), title_rect, pill_radius, pill_edit);
 
                 if show_search_btn {
                     let icon = if self.show_search { icons::CLOSE } else { icons::SEARCH };
@@ -3861,26 +3860,15 @@ impl SkiApp {
         (self.tabs[self.active_tab].id, self.current_path.clone(), !self.search_query.trim().is_empty())
     }
 
-    /// The tint under the files that ties the listing to the folder it opened out of, or follows
-    /// the keyboard. Returns whether it stands in for the tint of the selected file.
-    fn paint_listing_tint(&self, ui: &egui::Ui, motion: &mut listing_motion::ListingMotion, slot_of: impl Fn(usize) -> egui::Rect) -> bool {
-        let radius = egui::CornerRadius::same(material::radius_md());
-        if let Some((rect, strength)) = motion.unfolding(ui.clip_rect()) {
-            ui.painter().rect_filled(rect, radius, self.theme.tint(material::ALPHA_SEL_BG).gamma_multiply(strength));
-        }
+    /// The tint of the selected file while it follows the keyboard from one file to the next.
+    /// Returns whether it stands in for the file's own.
+    fn paint_gliding_tint(&self, ui: &egui::Ui, motion: &mut listing_motion::ListingMotion, slot_of: impl Fn(usize) -> egui::Rect) -> bool {
         let one = self.selected_index.filter(|i| self.selection.len() == 1 && self.selection.contains(i));
         let tint = motion.gliding(ui.ctx(), one.map(|i| (i, slot_of(i))));
         if let Some(rect) = tint {
-            ui.painter().rect_filled(rect, radius, self.theme.tint(material::ALPHA_SEL_BG));
+            ui.painter().rect_filled(rect, egui::CornerRadius::same(material::radius_md()), self.theme.tint(material::ALPHA_SEL_BG));
         }
         tint.is_some()
-    }
-
-    fn paint_glow(&self, ui: &egui::Ui, slot: egui::Rect, pose: &listing_motion::Pose) {
-        if pose.glow > 0.0 {
-            let tint = self.theme.tint(material::ALPHA_SEL_HOVER).gamma_multiply(pose.glow * pose.alpha);
-            ui.painter().rect_filled(slot.translate(pose.offset), egui::CornerRadius::same(material::radius_md()), tint);
-        }
     }
 
     fn render_list_view(&mut self, ui: &mut egui::Ui) {
@@ -3888,7 +3876,6 @@ impl SkiApp {
         let should_scroll = std::mem::take(&mut self.scroll_to_selected);
         let landing = self.landing.take();
         let place = self.listing_place();
-        let filter = (self.show_hidden, self.type_filter);
         let mut motion = std::mem::take(&mut self.motion);
         let row_height = material::animate_value(ui.ctx(), egui::Id::unique("list_row_height"), self.settings.density.row_height(), material::DRIFT);
         let show_thumbs = self.settings.show_thumbnails;
@@ -3937,8 +3924,8 @@ impl SkiApp {
             let first = (((clip.top() - area.top()) / (row_height + gap)).floor().max(0.0) as usize).min(self.items.len());
             let last = (((clip.bottom() - area.top()) / (row_height + gap)).ceil().max(0.0) as usize).min(self.items.len());
             let slot_of = |idx: usize| item_rects[idx].1;
-            motion.begin(ui.ctx(), place, (ViewMode::List, 1, egui::Vec2::ZERO), area.min, &self.items, filter, slot_of);
-            let carried = self.paint_listing_tint(ui, &mut motion, slot_of);
+            motion.begin(ui.ctx(), place, (ViewMode::List, 1, egui::Vec2::ZERO), area.min, &self.items, slot_of);
+            let carried = self.paint_gliding_tint(ui, &mut motion, slot_of);
             for (item, slot, pose) in motion.leaving() {
                 let mut ghost = ui.new_child(egui::UiBuilder::new().max_rect(slot).id_salt(("gone", &item.path)).disabled());
                 let thumb = thumb_for(&self.thumbs, &self.folder_icons, item, show_thumbs);
@@ -3957,7 +3944,6 @@ impl SkiApp {
                 let thumb = thumb_for(&self.thumbs, &self.folder_icons, item, show_thumbs);
                 let icon = slot.left_center() + egui::vec2(material::ROW_ICON_X, 0.0);
                 let pose = motion.pose(item, idx, slot, icon, idx.saturating_sub(first));
-                self.paint_glow(ui, slot, &pose);
                 // Rows keep their size: on something this wide, growing would push the columns sideways
                 let resp = material::displaced(ui, pose.offset, icon, 1.0, pose.alpha, |ui| {
                     let resp = ui
@@ -3968,7 +3954,7 @@ impl SkiApp {
                     plugin_ui::paint_marks(ui, &self.theme, &self.plugins.marks(item), egui::pos2(resp.rect.left() + 38.0, resp.rect.center().y + 9.0), egui::pos2(resp.rect.left() + 13.0, resp.rect.center().y + 12.0));
                     resp
                 });
-                let resp = item_tooltip(resp, item);
+                let resp = item_tooltip(resp, item, &self.popup_theme, thumb);
                 let mods = ui.input(|i| i.modifiers);
                 if resp.clicked() {
                     if self.settings.single_click_open && !mods.command && !mods.shift {
@@ -4026,7 +4012,6 @@ impl SkiApp {
         let should_scroll = std::mem::take(&mut self.scroll_to_selected);
         let landing = self.landing.take();
         let place = self.listing_place();
-        let filter = (self.show_hidden, self.type_filter);
         let mut motion = std::mem::take(&mut self.motion);
         // Cells follow the setting at once, and `motion` carries the tiles over: animating the cells
         // themselves would reflow every tile on every frame
@@ -4070,8 +4055,8 @@ impl SkiApp {
                 let origin = egui::pos2(area.left() + gap / 2.0 + col as f32 * (cell.x + gap), area.top() + row as f32 * (cell.y + spacing));
                 egui::Rect::from_min_size(origin, cell)
             };
-            motion.begin(ui.ctx(), place, (ViewMode::Grid, cols, cell), area.min, &self.items, filter, slot_of);
-            let carried = self.paint_listing_tint(ui, &mut motion, slot_of);
+            motion.begin(ui.ctx(), place, (ViewMode::Grid, cols, cell), area.min, &self.items, slot_of);
+            let carried = self.paint_gliding_tint(ui, &mut motion, slot_of);
             for (item, slot, pose) in motion.leaving() {
                 let mut ghost = ui.new_child(egui::UiBuilder::new().max_rect(slot).id_salt(("gone", &item.path)).disabled());
                 let thumb = thumb_for(&self.thumbs, &self.folder_icons, item, show_thumbs);
@@ -4095,7 +4080,6 @@ impl SkiApp {
                     let thumb = thumb_for(&self.thumbs, &self.folder_icons, item, show_thumbs);
                     let picture = slot.center_top() + egui::vec2(0.0, 12.0 + grid_size.picture_size() * 0.5);
                     let pose = motion.pose(item, idx, slot, picture, row_idx.saturating_sub(first_row) + col_idx);
-                    self.paint_glow(ui, slot, &pose);
                     let resp = material::displaced(ui, pose.offset, picture, pose.scale, pose.alpha, |ui| {
                         let resp = ui
                             .scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| {
@@ -4105,7 +4089,7 @@ impl SkiApp {
                         plugin_ui::paint_marks(ui, &self.theme, &self.plugins.marks(item), egui::pos2(resp.rect.right() - 12.0, resp.rect.top() + 12.0), egui::pos2(resp.rect.left() + 14.0, resp.rect.top() + 12.0));
                         resp
                     });
-                    let resp = item_tooltip(resp, item);
+                    let resp = item_tooltip(resp, item, &self.popup_theme, thumb);
                     item_rects.push((idx, resp.rect));
                     let mods = ui.input(|i| i.modifiers);
                     if resp.clicked() {
@@ -6993,25 +6977,56 @@ fn paint_badge(ui: &egui::Ui, theme: &SerpantinumTheme, badge: Badge, center: eg
     painter.text(center, egui::Align2::CENTER_CENTER, badge.letter, egui::FontId::proportional(9.5), theme.base);
 }
 
-/// Hovering a file or folder shows its full name, which a tile or row may have cut short, with its
-/// type, size and when it was last changed.
-fn item_tooltip(resp: egui::Response, item: &FileItem) -> egui::Response {
-    resp.on_hover_ui(|ui| {
-        ui.set_max_width(360.0);
-        ui.add(egui::Label::new(egui::RichText::new(&item.name).strong()).wrap());
-        egui::Grid::new("item_tooltip").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
-            let rows = [
-                (tr("Type"), crate::fs::props::describe(item)),
-                (tr("Size"), item.formatted_size()),
-                (tr("Modified"), crate::fs::props::format_datetime(item.modified)),
-            ];
-            for (label, value) in rows {
-                ui.weak(label);
-                ui.label(value);
+/// Resting on a file or folder shows a small card with its preview or icon, its full name, which a
+/// tile or row may have cut short, its type, size and when it was last changed. The card grows out
+/// of the spot where the pointer rests and shrinks back into it.
+fn item_tooltip(resp: egui::Response, item: &FileItem, theme: &SerpantinumTheme, thumb: Option<&egui::TextureHandle>) -> egui::Response {
+    const ICON: f32 = 40.0;
+    const WIDTH: f32 = 300.0;
+    /// Clear of the pointer itself.
+    const GAP: f32 = 16.0;
+    // It stays where the pointer came to rest, also when that moves on along the row
+    let spot = resp.id.with("tooltip_spot");
+    if resp.hovered() && !resp.is_tooltip_open() && let Some(pos) = resp.ctx.input(|i| i.pointer.hover_pos()) {
+        resp.ctx.data_mut(|d| d.insert_temp(spot, pos));
+    }
+    let at = resp.ctx.data(|d| d.get_temp::<egui::Pos2>(spot)).unwrap_or(resp.rect.center());
+    let mut tooltip = egui::Tooltip::for_enabled(&resp).gap(GAP).width(WIDTH);
+    tooltip.popup = tooltip.popup.at_position(at).frame(
+        egui::Frame::new()
+            .fill(theme.surface0)
+            .corner_radius(egui::CornerRadius::same(material::radius_container()))
+            .shadow(resp.ctx.global_style().visuals.popup_shadow)
+            .inner_margin(egui::Margin::same(12)),
+    );
+    let shown = tooltip.show(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(12.0, 4.0);
+        let text = |text: &str, size: f32, color: egui::Color32| egui::RichText::new(text).size(size).color(color);
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(ICON), egui::Sense::hover());
+            match thumb {
+                Some(tex) => material::paint_thumb(ui, tex, rect, material::radius_sm()),
+                None => material::paint_item_icon(ui.painter(), item, rect.center(), ICON * 0.8, material::item_icon_animated(item, theme, 0.0), 1.0),
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add(egui::Label::new(text(&item.name, material::FONT_BODY, theme.text).strong()).wrap());
+                ui.add(egui::Label::new(text(&crate::fs::props::describe(item), material::FONT_CAPTION, theme.subtext1)).wrap());
+            });
+        });
+        ui.add_space(4.0);
+        egui::Grid::new("item_tooltip").num_columns(2).spacing([12.0, 4.0]).min_col_width(ICON).show(ui, |ui| {
+            for (label, value) in [(tr("Size"), item.formatted_size()), (tr("Modified"), crate::fs::props::format_datetime(item.modified))] {
+                ui.label(text(label, material::FONT_CAPTION, theme.subtext0));
+                ui.label(text(&value, material::FONT_CAPTION, theme.text));
                 ui.end_row();
             }
         });
-    })
+    });
+    if let Some(card) = shown.map(|s| s.response) {
+        material::popout(&resp.ctx, card.layer_id, card.rect.clamp(at), 0.88, true);
+    }
+    resp
 }
 
 /// Thumbnail for a row: the image itself, or a folder's custom icon.

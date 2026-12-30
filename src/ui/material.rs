@@ -163,14 +163,6 @@ pub fn focus_color(ctx: &egui::Context) -> Color32 {
     ctx.data(|d| d.get_temp::<Color32>(focus_color_id())).unwrap_or(Color32::from_rgb(180, 140, 255))
 }
 
-/// Outline of a text field being typed in, quieter than the ring of keyboard navigation.
-pub fn paint_field_outline(painter: &egui::Painter, rect: Rect, radius: CornerRadius, t: f32) {
-    if t > 0.01 {
-        let stroke = egui::Stroke::new(1.5, focus_color(painter.ctx()).gamma_multiply(0.55 * t));
-        painter.rect_stroke(snap(painter, rect), radius, stroke, egui::StrokeKind::Inside);
-    }
-}
-
 /// Ring around a focused widget. `t` is the focus fade from `Fx::focus`.
 pub fn paint_focus_ring(painter: &egui::Painter, rect: Rect, radius: CornerRadius, t: f32) {
     if t > 0.01 {
@@ -1060,7 +1052,7 @@ pub fn item_icon_animated(item: &FileItem, theme: &SerpantinumTheme, sel_t: f32)
 }
 
 /// Paints a preview as a rounded picture that keeps its aspect ratio inside `rect`.
-fn paint_thumb(ui: &egui::Ui, tex: &egui::TextureHandle, rect: Rect, radius: u8) {
+pub(crate) fn paint_thumb(ui: &egui::Ui, tex: &egui::TextureHandle, rect: Rect, radius: u8) {
     let size = tex.size_vec2();
     let fit = (rect.width() / size.x).min(rect.height() / size.y);
     let shown = Rect::from_center_size(rect.center(), size * fit);
@@ -2378,41 +2370,24 @@ pub fn divider(ui: &mut egui::Ui, theme: &SerpantinumTheme) {
     ui.painter().rect_filled(snap(ui.painter(), line), 0, theme.with_alpha(theme.text, ALPHA_DIVIDER));
 }
 
-/// A text field's frame, whose outline fades in while the text in it has the focus.
-pub struct InputFrame(egui::Frame);
-
-impl InputFrame {
-    pub fn show<R>(self, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
-        let out = self.0.show(ui, add);
-        let (ctx, rect) = (ui.ctx(), out.response.rect);
-        let focused = ctx.text_edit_focused()
-            && ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|r| r.layer_id == ui.layer_id() && rect.contains(r.rect.center()));
-        let t = animate(ctx, out.response.id.with("focus"), focused);
-        paint_field_outline(ui.painter(), rect, CornerRadius::same(radius_lg()), t);
-        out
-    }
-}
-
 /// Input field frame with consistent surface color and corner radius.
-pub fn input_frame(theme: &SerpantinumTheme) -> InputFrame {
+pub fn input_frame(theme: &SerpantinumTheme) -> egui::Frame {
     input_frame_padded(theme, 8)
 }
 
 /// `input_frame` that is `height` tall around a line of text `text_height` tall, to stand in a
 /// row of buttons, its text kept on the field's center the same way.
-pub fn input_frame_sized(theme: &SerpantinumTheme, height: f32, text_height: f32) -> InputFrame {
+pub fn input_frame_sized(theme: &SerpantinumTheme, height: f32, text_height: f32) -> egui::Frame {
     input_frame_padded(theme, ((height - text_height) / 2.0).max(INPUT_TEXT_DROP as f32).round() as i8)
 }
 
-fn input_frame_padded(theme: &SerpantinumTheme, pad: i8) -> InputFrame {
-    InputFrame(
-        egui::Frame::new()
-            .fill(theme.surface1)
-            .corner_radius(CornerRadius::same(radius_lg()))
-            // The text's line box keeps more room above the letters than below, so the content
-            // starts a little lower to look centered
-            .inner_margin(egui::Margin { left: 14, right: 14, top: pad + INPUT_TEXT_DROP, bottom: pad - INPUT_TEXT_DROP }),
-    )
+fn input_frame_padded(theme: &SerpantinumTheme, pad: i8) -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme.surface1)
+        .corner_radius(CornerRadius::same(radius_lg()))
+        // The text's line box keeps more room above the letters than below, so the content
+        // starts a little lower to look centered
+        .inner_margin(egui::Margin { left: 14, right: 14, top: pad + INPUT_TEXT_DROP, bottom: pad - INPUT_TEXT_DROP })
 }
 
 /// How far `input_frame` lowers its content so the text reads centered.

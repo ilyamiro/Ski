@@ -1,6 +1,6 @@
 //! Motion of the file listing. A folder opens out of the row or tile it was, and closes back into it
 //! on the way out; files glide to their new places when the order, the view or their size changes,
-//! new ones come in with a glow and those that are gone fade out. The rows and tiles themselves are always laid out at their final place, so what
+//! new ones fade in and those that are gone fade out. The rows and tiles themselves are always laid out at their final place, so what
 //! is clicked or dragged never depends on an animation; only the picture is moved (`displaced`).
 
 use std::collections::{HashMap, HashSet};
@@ -10,8 +10,8 @@ use egui::{Pos2, Rect, Vec2};
 
 use crate::fs::file_item::FileItem;
 use crate::ui::material::pulse_icon;
-use crate::ui::motion::{animate_value, animations_enabled, reset_anim, ANIM, DRIFT, GLIDE, MAX_STEP};
-use super::{TypeFilter, ViewMode};
+use crate::ui::motion::{animate_value, animations_enabled, reset_anim, ANIM, DRIFT, MAX_STEP};
+use super::ViewMode;
 
 /// Seconds a file takes to fade in or out.
 const FADE: f64 = 0.16;
@@ -31,10 +31,6 @@ const SPREAD_MAX: f32 = 14.0;
 /// Seconds the row that was opened keeps its name, and until the first file of the folder shows.
 const HANDOVER: f64 = 0.07;
 const AFTER_HANDOVER: f64 = 0.03;
-/// Seconds the tint takes between a row and the whole listing.
-const UNFOLD: f64 = 0.32;
-/// Seconds a file that just turned up glows.
-const GLOW: f64 = 0.9;
 /// A listing that took longer than this to read has lost touch with the click that opened it.
 const STALE: f64 = 0.4;
 
@@ -58,13 +54,6 @@ enum Way {
     Into(PathBuf),
 }
 
-/// The tint that spreads from an opened row over the listing, or gathers in the row of a closed one.
-struct Unfold {
-    row: Rect,
-    opening: bool,
-    since: f64,
-}
-
 #[derive(Default)]
 pub(super) struct ListingMotion {
     /// The files on screen, by path.
@@ -78,7 +67,8 @@ pub(super) struct ListingMotion {
     way: Way,
     /// The middle of the row the listing opens out of or closes into.
     hinge: Option<Pos2>,
-    unfold: Option<Unfold>,
+    /// Whether it opens out of that row, rather than closing into it.
+    opening: bool,
     entering: bool,
     /// The files listed are not the ones of the last frame.
     changed: bool,
@@ -89,9 +79,6 @@ pub(super) struct ListingMotion {
     switched_view: bool,
     /// Search results change with every letter typed, and would push each other around without end.
     quiet: bool,
-    /// What the listing is limited to. Files that turn up because that changed are not news.
-    filter: Option<Filter>,
-    news: bool,
     renamed: bool,
     /// Icons to spring as soon as the files are drawn.
     pulses: Vec<PathBuf>,
@@ -105,9 +92,6 @@ pub(super) struct ListingMotion {
     active: bool,
 }
 
-/// Hidden files shown, and the file type.
-pub(super) type Filter = (bool, TypeFilter);
-
 struct Seen {
     item: FileItem,
     idx: usize,
@@ -120,8 +104,6 @@ struct Seen {
     scale_speed: f32,
     /// When it began to fade in.
     born: f64,
-    /// It just turned up in a folder that was on show.
-    new: bool,
     pass: u64,
 }
 
@@ -139,8 +121,6 @@ pub(super) struct Pose {
     pub offset: Vec2,
     pub scale: f32,
     pub alpha: f32,
-    /// How much a file that just turned up glows.
-    pub glow: f32,
 }
 
 impl ListingMotion {
@@ -191,8 +171,7 @@ impl ListingMotion {
 
     /// Call before the files are drawn. `origin` is where the content begins on screen, and `slot_of`
     /// the place of a file by its index.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn begin(&mut self, ctx: &egui::Context, place: Place, arrangement: Arrangement, origin: Pos2, items: &[FileItem], filter: Filter, slot_of: impl Fn(usize) -> Rect) {
+    pub(super) fn begin(&mut self, ctx: &egui::Context, place: Place, arrangement: Arrangement, origin: Pos2, items: &[FileItem], slot_of: impl Fn(usize) -> Rect) {
         let quiet = place.2;
         let pass = ctx.cumulative_pass_nr();
         let now = ctx.input(|i| i.time);
@@ -210,7 +189,6 @@ impl ListingMotion {
         if self.entering || !animations_enabled() {
             self.seen.clear();
             self.leaving.clear();
-            self.unfold = None;
             self.hinge = None;
         }
         let way = std::mem::take(&mut self.way);
@@ -220,14 +198,13 @@ impl ListingMotion {
             match way {
                 Way::Out(seen) if prompt => {
                     self.hinge = Some(seen.anchor);
-                    self.unfold = Some(Unfold { row: seen.slot, opening: true, since: now });
+                    self.opening = true;
                     self.leaving.push(Leaving { item: seen.item, opened: true, slot: seen.slot.translate(-origin.to_vec2()), since: now });
                     self.way = Way::Apart;
                 }
                 Way::Into(child) => {
-                    let row = items.iter().position(|i| i.path == child).map(&slot_of);
-                    self.hinge = row.map(|r| r.center());
-                    self.unfold = row.map(|row| Unfold { row, opening: false, since: now });
+                    self.hinge = items.iter().position(|i| i.path == child).map(|i| slot_of(i).center());
+                    self.opening = false;
                     self.way = Way::Side(-1.0);
                 }
                 Way::Out(_) => self.way = Way::Side(1.0),
@@ -237,10 +214,6 @@ impl ListingMotion {
         let elsewhere = |s: &Seen| items.get(s.idx).is_none_or(|i| i.path.as_os_str() != s.item.path.as_os_str());
         self.changed = !first && !self.entering && (self.count != items.len() || self.seen.values().any(elsewhere));
         self.shuffled = self.changed && self.count == items.len() && !std::mem::take(&mut self.renamed);
-        self.news = self.filter == Some(filter);
-        if self.changed || self.entering || first {
-            self.filter = Some(filter);
-        }
         if self.changed && !quiet {
             let mut gone: HashSet<_> = self.seen.values().filter(|s| elsewhere(s)).map(|s| s.item.path.as_os_str()).collect();
             for item in items {
@@ -271,22 +244,8 @@ impl ListingMotion {
         self.leaving.iter().map(|l| {
             let left = (1.0 - (self.now - l.since) / if l.opened { HANDOVER } else { FADE }).max(0.0) as f32;
             let scale = if l.opened { 2.0 - SMALL + (SMALL - 1.0) * left } else { SMALL + (1.0 - SMALL) * left };
-            (&l.item, l.slot.translate(self.origin.to_vec2()), Pose { offset: Vec2::ZERO, scale, alpha: left, glow: 0.0 })
+            (&l.item, l.slot.translate(self.origin.to_vec2()), Pose { offset: Vec2::ZERO, scale, alpha: left })
         })
-    }
-
-    /// The tint between an opened or closed folder's row and the whole listing, `view`: its place
-    /// and strength. Drawn under the files.
-    pub(super) fn unfolding(&self, view: Rect) -> Option<(Rect, f32)> {
-        let Unfold { row, opening, since } = self.unfold.as_ref()?;
-        let left = GLIDE.step(1.0, 0.0, (self.now - since) as f32).0.clamp(0.0, 1.0);
-        let row = row.intersect(view);
-        if !row.is_positive() {
-            return None;
-        }
-        let (from, to) = if *opening { (row, view) } else { (view, row) };
-        // Gathering starts from nothing, so the listing doesn't light up before there are files in it
-        Some((from.lerp_towards(&to, 1.0 - left), if *opening { left } else { left * (1.0 - left) * 2.0 }))
     }
 
     /// The tint of the one selected file while it moves there from the one the keyboard was on.
@@ -323,7 +282,7 @@ impl ListingMotion {
     /// screen, by which a folder comes in one after the other.
     pub(super) fn pose(&mut self, item: &FileItem, idx: usize, slot: Rect, anchor: Pos2, rank: usize) -> Pose {
         if !animations_enabled() {
-            return Pose { offset: Vec2::ZERO, scale: 1.0, alpha: 1.0, glow: 0.0 };
+            return Pose { offset: Vec2::ZERO, scale: 1.0, alpha: 1.0 };
         }
         let (now, step, pass) = (self.now, self.step, self.pass);
         let seen = self.seen.entry(key(&item.path)).and_modify(|s| {
@@ -349,7 +308,7 @@ impl ListingMotion {
                 if self.arrangement.is_some_and(|a| a.0 == ViewMode::List) {
                     away.x = 0.0;
                 }
-                let opening = self.unfold.as_ref().is_some_and(|u| u.opening);
+                let opening = self.opening;
                 let way = away * (SPREAD_MAX / away.length().max(SPREAD_MAX / SPREAD));
                 let rank = (away.length() / slot.height()) as usize;
                 let after = if opening { AFTER_HANDOVER } else { 0.0 };
@@ -363,8 +322,7 @@ impl ListingMotion {
                 // Only scrolled into view
                 (Vec2::ZERO, 1.0, now - FADE)
             };
-            let new = self.changed && self.news && !self.quiet;
-            Seen { item: item.clone(), idx, slot, anchor, offset, speed: Vec2::ZERO, scale, scale_speed: 0.0, born, new, pass }
+            Seen { item: item.clone(), idx, slot, anchor, offset, speed: Vec2::ZERO, scale, scale_speed: 0.0, born, pass }
         });
         (seen.idx, seen.slot, seen.anchor, seen.pass) = (idx, slot, anchor, pass);
         let alpha = 1.0 - (1.0 - ((now - seen.born) / FADE).clamp(0.0, 1.0) as f32).powi(2);
@@ -374,10 +332,8 @@ impl ListingMotion {
         if (seen.scale - 1.0).abs() < 0.001 && seen.scale_speed.abs() < 0.02 {
             (seen.scale, seen.scale_speed) = (1.0, 0.0);
         }
-        let glow = if seen.new { (1.0 - (now - seen.born) / GLOW).clamp(0.0, 1.0) as f32 } else { 0.0 };
-        seen.new = glow > 0.0;
-        self.active |= alpha < 1.0 || seen.offset != Vec2::ZERO || seen.scale != 1.0 || seen.new;
-        Pose { offset: seen.offset, scale: seen.scale, alpha, glow }
+        self.active |= alpha < 1.0 || seen.offset != Vec2::ZERO || seen.scale != 1.0;
+        Pose { offset: seen.offset, scale: seen.scale, alpha }
     }
 
     /// Call after the files are drawn.
@@ -385,8 +341,7 @@ impl ListingMotion {
         let pass = self.pass;
         self.seen.retain(|_, s| s.pass == pass);
         self.way = Way::Apart;
-        self.unfold.take_if(|u| self.now - u.since > UNFOLD);
-        if self.active || !self.leaving.is_empty() || self.unfold.is_some() {
+        if self.active || !self.leaving.is_empty() {
             ctx.request_repaint();
         }
     }
@@ -432,7 +387,7 @@ mod tests {
             let motion = &mut self.motion;
             let mut out = self.ctx.run_ui(raw, |ui| {
                 poses.clear();
-                motion.begin(ui.ctx(), (0, folder.into(), quiet), (ViewMode::List, 1, Vec2::ZERO), Pos2::ZERO, items, (false, TypeFilter::All), slot_of);
+                motion.begin(ui.ctx(), (0, folder.into(), quiet), (ViewMode::List, 1, Vec2::ZERO), Pos2::ZERO, items, slot_of);
                 for (i, item) in items.iter().enumerate() {
                     let slot = slot_of(i);
                     poses.push(motion.pose(item, i, slot, slot.left_center(), i));
@@ -508,27 +463,13 @@ mod tests {
         assert!(poses[0].offset.y > 0.0 && poses[1].offset.y == 0.0 && poses[2].offset.y < 0.0);
         assert!(poses.iter().all(|p| p.offset.x == 0.0), "nothing moves sideways");
         assert_eq!(bench.motion.leaving().count(), 1, "the row hands over to the folder");
-        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 400.0));
-        assert_eq!(bench.motion.unfolding(view).unwrap().0.height(), ROW);
         for _ in 0..60 {
             bench.frame("/inside", &items, false);
         }
-        assert!(bench.motion.unfolding(view).is_none());
 
         bench.motion.close(items[1].path.clone());
         let poses = bench.frame(folder, &items, false);
         assert!(poses[0].offset.y < 0.0 && poses[2].offset.y > 0.0);
-        assert_eq!(bench.motion.unfolding(view).unwrap().0, view);
-    }
-
-    #[test]
-    fn only_files_that_turned_up_glow() {
-        let (_dir, items) = files(&["a", "b"]);
-        let mut bench = Bench::new();
-        bench.frame("/x", &items[..1], false);
-        let poses = bench.frame("/x", &items, false);
-        assert!(poses[0].glow == 0.0 && poses[1].glow > 0.9);
-        assert!(bench.frame("/y", &items, false).iter().all(|p| p.glow == 0.0));
     }
 
     #[test]
@@ -540,7 +481,6 @@ mod tests {
         let poses = bench.frame("/x", &items[1..], false);
         assert_eq!(bench.motion.leaving().count(), 0);
         assert_eq!((poses[0].offset.y, poses[1].offset.y), (ROW, -ROW));
-        assert_eq!(poses[1].glow, 0.0);
     }
 
     #[test]
