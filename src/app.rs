@@ -1970,6 +1970,11 @@ impl SkiApp {
         }
     }
 
+    fn toggle_hidden(&mut self) {
+        self.show_hidden = !self.show_hidden;
+        self.reread_items();
+    }
+
     fn is_act_pressed(&self, ctx: &egui::Context, act: crate::keymap::Action) -> bool {
         // Typing to filter owns the bare letters, so the vim ones don't swallow the first letter of a name
         let vim_keys = self.settings.vim_keys && !self.settings.type_to_filter;
@@ -2201,6 +2206,13 @@ impl SkiApp {
         }
         self.handle_drops(ctx);
 
+        // The name field of a dialog has the focus, and to a text field Ctrl+H is Backspace
+        if self.chooser.is_some() && ctx.egui_wants_keyboard_input() && self.is_act_pressed(ctx, crate::keymap::Action::ToggleHidden) {
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { pressed: true, modifiers, .. } if modifiers.command)));
+            self.toggle_hidden();
+            return;
+        }
+
         if ctx.egui_wants_keyboard_input() {
             // Down leaves the search field for the results, where every arrow walks them as in a folder;
             // Enter opens the result reached
@@ -2367,8 +2379,7 @@ impl SkiApp {
         }
 
         if self.is_act_pressed(ctx, crate::keymap::Action::ToggleHidden) {
-            self.show_hidden = !self.show_hidden;
-            self.reread_items();
+            self.toggle_hidden();
             handled = true;
         }
 
@@ -2794,7 +2805,8 @@ impl eframe::App for SkiApp {
             }
         }
 
-        let title = format!("{} — Ski", self.location_name());
+        // A dialog keeps the title the app asking for a file gave it
+        let title = self.chooser.as_ref().and_then(|c| c.spec.title.clone()).unwrap_or_else(|| format!("{} — Ski", self.location_name()));
         if title != self.window_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;

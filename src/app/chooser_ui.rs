@@ -180,7 +180,7 @@ impl SkiApp {
                                 .show(ui, |ui| {
                                     egui::TextEdit::singleline(&mut ch.name_input)
                                         .frame(egui::Frame::NONE)
-                                        .desired_width(240.0_f32.min(ui.available_width() - 160.0).max(80.0))
+                                        .desired_width((ui.available_width() - if ch.spec.filters.is_empty() && ch.spec.choices.is_empty() { 30.0 } else { 160.0 }).clamp(80.0, 360.0))
                                         .font(egui::FontId::proportional(material::FONT_BODY))
                                         .show(ui)
                                 })
