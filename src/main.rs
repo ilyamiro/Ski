@@ -13,6 +13,7 @@ mod settings_watch;
 mod theme_watch;
 mod thumbs;
 mod ui;
+mod update;
 mod wayland_dnd;
 mod wayland_parent;
 mod x11_dnd;
@@ -26,6 +27,9 @@ use ui::theme::SerpantinumTheme;
 fn main() -> eframe::Result {
     let _ = instance::exe();
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == update::APPLY_FLAG) {
+        std::process::exit(update::apply(&args[1..]));
+    }
     if args.first().is_some_and(|a| a == "--portal") {
         if let Err(err) = portal::serve() {
             eprintln!("ski: {err}");

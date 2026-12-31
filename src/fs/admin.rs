@@ -26,7 +26,7 @@ pub fn config_override() -> Option<PathBuf> {
     std::env::var_os(CONFIG_ENV).map(PathBuf::from).filter(|p| !p.as_os_str().is_empty())
 }
 
-fn pkexec() -> Option<PathBuf> {
+pub(crate) fn pkexec() -> Option<PathBuf> {
     let paths = std::env::var_os("PATH").unwrap_or_default();
     // NixOS and a few other systems keep the setuid wrapper outside the usual PATH of a desktop session
     let extra = ["/run/wrappers/bin", "/usr/bin", "/usr/local/bin"].map(PathBuf::from);
