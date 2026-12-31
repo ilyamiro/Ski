@@ -2653,6 +2653,9 @@ fn landing_offset(landing: f32, focus: Option<egui::Rangef>, content: f32, view:
     }
 }
 
+/// From one floating pill at the bottom of the listing to the next one above it.
+const PILL_STEP: f32 = 36.0;
+
 /// Seconds a folder that was left takes to fade out of the path bar.
 const CRUMB_FADE: f64 = 0.18;
 
@@ -3904,11 +3907,12 @@ impl SkiApp {
         let tab_scroll_id = ("files_scroll", self.tabs[self.active_tab].id);
         let mut scroll = egui::ScrollArea::vertical().id_salt(tab_scroll_id).auto_shrink([false, false]);
         let step = row_height + 1.0;
-        let focus = self.selected_index.map(|i| egui::Rangef::new(i as f32 * step, i as f32 * step + row_height));
+        let pill_room = self.pill_room();
+        let focus = self.selected_index.map(|i| egui::Rangef::new(i as f32 * step, i as f32 * step + row_height + pill_room));
         if let Some(landing) = landing {
             // The scroll area still goes by the length of the last folder, and would spring back to its end
             egui::scroll_area::State::default().store(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new(tab_scroll_id)));
-            scroll = scroll.vertical_scroll_offset(landing_offset(landing, focus, self.items.len() as f32 * step - 1.0, ui.available_height()));
+            scroll = scroll.vertical_scroll_offset(landing_offset(landing, focus, self.items.len() as f32 * step - 1.0 + pill_room, ui.available_height()));
         }
         let scroll_out = scroll.show(ui, |ui| {
             let gap = 1.0;
@@ -3916,7 +3920,7 @@ impl SkiApp {
             // The whole column is taken at once and every row sits at a position computed from its index,
             // so rows out of view cost nothing: a big folder no longer walks the layout once per row each frame
             let total = (self.items.len() as f32 * (row_height + gap) - gap).max(0.0);
-            let (_, area) = ui.allocate_space(egui::vec2(width, total));
+            let (_, area) = ui.allocate_space(egui::vec2(width, total + pill_room));
             let clip = ui.clip_rect();
             item_rects.extend((0..self.items.len()).map(|idx| {
                 (idx, egui::Rect::from_min_size(egui::pos2(area.left(), area.top() + idx as f32 * (row_height + gap)), egui::vec2(width, row_height)))
@@ -4036,11 +4040,12 @@ impl SkiApp {
         let cols_in = |width: f32| ((width + spacing) / (cell.x + spacing)).floor().max(1.0) as usize;
         let cols = cols_in(ui.available_width());
         let step = cell.y + spacing;
-        let focus = self.selected_index.map(|i| (i / cols) as f32 * step).map(|top| egui::Rangef::new(top, top + cell.y));
+        let pill_room = self.pill_room();
+        let focus = self.selected_index.map(|i| (i / cols) as f32 * step).map(|top| egui::Rangef::new(top, top + cell.y + pill_room));
         if let Some(landing) = landing {
             // The scroll area still goes by the length of the last folder, and would spring back to its end
             egui::scroll_area::State::default().store(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new(tab_scroll_id)));
-            scroll = scroll.vertical_scroll_offset(landing_offset(landing, focus, self.items.len().div_ceil(cols) as f32 * step, ui.available_height()));
+            scroll = scroll.vertical_scroll_offset(landing_offset(landing, focus, self.items.len().div_ceil(cols) as f32 * step + pill_room, ui.available_height()));
         }
         let scroll_out = scroll.show(ui, |ui| {
             let cols = cols_in(ui.available_width());
@@ -4048,7 +4053,7 @@ impl SkiApp {
             let gap = ((ui.available_width() - cols as f32 * cell.x) / cols as f32).max(spacing);
             // Every tile sits at a position computed from its row and column, never from its neighbours
             let rows = self.items.len().div_ceil(cols);
-            let (_, area) = ui.allocate_space(egui::vec2(ui.available_width(), rows as f32 * (cell.y + spacing)));
+            let (_, area) = ui.allocate_space(egui::vec2(ui.available_width(), rows as f32 * (cell.y + spacing) + pill_room));
             let clip = ui.clip_rect();
             let slot_of = |idx: usize| {
                 let (row, col) = (idx / cols, idx % cols);
@@ -4334,6 +4339,16 @@ impl SkiApp {
         Some(text)
     }
 
+    /// Room kept free under the last item, so the listing scrolls clear of the pills floating over its
+    /// bottom. The one for the selection counts even with nothing selected: a click must not move the end.
+    fn pill_room(&self) -> f32 {
+        let (left, statuses) = if self.settings.show_status_bar { (1, self.plugins.statuses().len()) } else { (0, 0) };
+        match left.max(statuses + usize::from(self.clipboard.is_some())) {
+            0 => 0.0,
+            pills => pills as f32 * PILL_STEP + 8.0,
+        }
+    }
+
     /// Floating pill over the lower left of the listing, there only while something is selected;
     /// a second one on the right while files wait to be pasted. Clicks pass through both.
     fn render_selection_pill(&mut self, ctx: &egui::Context, area: egui::Rect) {
@@ -4369,12 +4384,12 @@ impl SkiApp {
         // Plugin status (the git branch) sits in the corner; the clipboard pill stacks above it
         let statuses = if self.settings.show_status_bar { self.plugins.statuses() } else { Vec::new() };
         for (i, status) in statuses.iter().enumerate() {
-            let pos = area.right_bottom() + egui::vec2(-14.0, -12.0 - 36.0 * i as f32);
+            let pos = area.right_bottom() + egui::vec2(-14.0, -12.0 - PILL_STEP * i as f32);
             pill(egui::Id::unique("plugin_status_area").with(i), pos, egui::Align2::RIGHT_BOTTOM, Some(status.icon), &status.text);
         }
         if let Some((paths, cut)) = &self.clipboard {
             let (label, icon) = if *cut { (trf("{} ready to move", &[&paths.len()]), icons::CUT) } else { (trf("{} ready to copy", &[&paths.len()]), icons::COPY) };
-            let lift = 36.0 * statuses.len() as f32;
+            let lift = PILL_STEP * statuses.len() as f32;
             let lift = material::animate_value(ctx, egui::Id::unique("clipboard_pill_lift"), lift, material::GLIDE);
             pill(egui::Id::unique("clipboard_pill_area"), area.right_bottom() + egui::vec2(-14.0, -12.0 - lift), egui::Align2::RIGHT_BOTTOM, Some(icon), &label);
         }
@@ -7761,6 +7776,41 @@ mod tests {
         assert!(app.drag_select.is_none());
         assert_eq!(app.selection, BTreeSet::from([0, 1, 2]));
 
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+    #[test]
+    fn the_last_item_scrolls_clear_of_the_selection_pill() {
+        use eframe::App;
+        let base = std::env::temp_dir().join(format!("ski_pill_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        for i in 0..200 {
+            std::fs::write(base.join(format!("{i:03}.txt")), "x").unwrap();
+        }
+        for view in [ViewMode::List, ViewMode::Grid] {
+            let ctx = egui::Context::default();
+            let mut app = SkiApp::new(base.clone(), SerpantinumTheme::default(), Settings::default(), &ctx);
+            // Whole frames save the settings and follow the file, which here would be the user's own
+            app.settings_unreadable = true;
+            app.settings_watch = None;
+            app.reload_items();
+            app.view_mode = view;
+            app.select_path(&base.join("199.txt"));
+            let mut frame = eframe::Frame::_new_kittest();
+            for i in 0..60 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))),
+                    time: Some(i as f64 / 10.0),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| app.ui(ui, &mut frame));
+                out.textures_delta.clear();
+            }
+            let pill = ctx.memory(|m| m.area_rect(egui::Id::unique("selection_pill_area"))).unwrap();
+            let last = app.last_item_rects.last().unwrap().1;
+            assert!(last.bottom() <= pill.top(), "{view:?}: {last:?} is under {pill:?}");
+            assert!(last.bottom() > pill.top() - 20.0, "{view:?}: {last:?} is far above {pill:?}");
+        }
         std::fs::remove_dir_all(&base).unwrap();
     }
     #[test]
