@@ -26,6 +26,7 @@ mod quick_look;
 mod swipe;
 mod watching;
 mod tabs;
+mod update_ui;
 use swipe::{Swipe, SwipeDetector};
 use tabs::TabSlot;
 use network_ui::OpenIn;
@@ -493,6 +494,8 @@ pub(crate) enum Dialog {
     /// A server asks a question, such as whether to trust its key.
     NetQuestion { id: u64, title: String, body: String, choices: Vec<String> },
     EditServer { index: usize, name: String, text: String, error: Option<String>, first_frame: bool },
+    /// A new version of Ski, and how its installation goes; `SkiApp::updates` holds the state.
+    Update,
 }
 
 /// Rubber-band drag selection started inside the file listing.
@@ -593,6 +596,7 @@ pub struct SkiApp {
     pub(crate) pending_open: Option<PathBuf>,
     drive_state: drives_ui::DriveState,
     net: network_ui::NetState,
+    updates: update_ui::Updates,
     /// For work that reports back from other threads.
     ctx: egui::Context,
     /// Where each pinned row was drawn last frame, for reordering by dragging.
@@ -819,6 +823,7 @@ impl SkiApp {
             pending_open: None,
             drive_state: drives_ui::DriveState::new(),
             net: network_ui::NetState::new(),
+            updates: update_ui::Updates::default(),
             ctx: ctx.clone(),
             pin_rects: Vec::new(),
             sidebar_editing: false,
@@ -2766,6 +2771,7 @@ impl eframe::App for SkiApp {
         self.poll_watch(&ctx);
         self.poll_drives(&ctx);
         self.poll_network(&ctx);
+        self.poll_updates(&ctx);
         self.drop_zones.clear();
         self.poll_config_files(&ctx);
         self.close_with_side_windows(&ctx);
@@ -5836,6 +5842,7 @@ impl SkiApp {
             Dialog::Confirm { .. } | Dialog::Alert { .. } | Dialog::RunScript { .. } => 400.0,
             Dialog::Connect { .. } => 480.0,
             Dialog::Login { .. } | Dialog::NetQuestion { .. } => 420.0,
+            Dialog::Update => 400.0,
             _ => 440.0,
         };
         let width = (screen.width() - 32.0).clamp(240.0, preferred);
@@ -5877,6 +5884,7 @@ impl SkiApp {
                             Dialog::Login { .. } => self.login_dialog_contents(ui, &mut dialog),
                             Dialog::NetQuestion { .. } => self.net_question_contents(ui, &mut dialog),
                             Dialog::EditServer { .. } => self.edit_server_contents(ui, &mut dialog),
+                            Dialog::Update => self.update_dialog_contents(ui),
                         });
                     });
             });
