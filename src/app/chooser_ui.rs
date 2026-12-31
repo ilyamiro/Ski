@@ -176,11 +176,14 @@ impl SkiApp {
                             // A frame is placed at the row's top rather than centred, so give it the row's
                             // exact height through its margin instead of leaving it to the text's height
                             let text_h = ui.fonts_mut(|f| f.row_height(&egui::FontId::proportional(material::FONT_BODY)));
+                            // Room is kept for the menus after the field, when there are any; 30 is the frame's margins
+                            let menus = !ch.spec.filters.is_empty() || !ch.spec.choices.is_empty();
+                            let (most, kept) = if menus { (240.0_f32, 160.0) } else { (360.0, 30.0) };
                             let field = material::input_frame_sized(&theme, material::BUTTON_HEIGHT, text_h)
                                 .show(ui, |ui| {
                                     egui::TextEdit::singleline(&mut ch.name_input)
                                         .frame(egui::Frame::NONE)
-                                        .desired_width(240.0_f32.min(ui.available_width() - 160.0).max(80.0))
+                                        .desired_width(most.min(ui.available_width() - kept).max(80.0))
                                         .font(egui::FontId::proportional(material::FONT_BODY))
                                         .show(ui)
                                 })
@@ -254,6 +257,45 @@ mod tests {
         app.chooser = Spec::parse(&args).map(Chooser::new);
         app.reload_items();
         app
+    }
+
+    #[test]
+    fn a_dialog_keeps_its_title_and_name_when_hidden_files_are_toggled() {
+        use eframe::App;
+        let work = std::env::temp_dir().join(format!("ski_chooser_keys_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        // Ctrl+H toggles and leaves the name alone; a plain key bound to the same is only typed
+        for (bind, key, mods, text, hidden, name) in [
+            ("Ctrl+H", egui::Key::H, egui::Modifiers::CTRL | egui::Modifiers::COMMAND, None, true, "new.txt"),
+            (".", egui::Key::Period, egui::Modifiers::NONE, Some("."), false, "..txt"),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = app_in(&work, &["--chooser", "--mode", "save", "--title", "Save it", "--name", "new.txt"]);
+            // Whole frames save the settings and follow the file, which here would be the user's own
+            app.settings_unreadable = true;
+            app.settings_watch = None;
+            app.settings.keybinds.insert("toggle_hidden".to_owned(), vec![bind.to_owned()]);
+            let mut frame = eframe::Frame::_new_kittest();
+            for i in 0..5 {
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 520.0))),
+                    time: Some(i as f64 / 10.0),
+                    ..Default::default()
+                };
+                if i == 3 {
+                    raw.events.push(egui::Event::ModifiersChanged(mods));
+                    raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: mods });
+                    raw.events.extend(text.map(|t: &str| egui::Event::Text(t.to_owned())));
+                }
+                let mut out = ctx.run_ui(raw, |ui| app.ui(ui, &mut frame));
+                out.textures_delta.clear();
+            }
+            assert_eq!(app.window_title, "Save it");
+            assert_eq!(app.show_hidden, hidden, "{bind}");
+            assert_eq!(app.chooser.as_ref().unwrap().name_input, name, "{bind}");
+        }
+        std::fs::remove_dir_all(&work).unwrap();
     }
 
     #[test]

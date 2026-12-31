@@ -152,7 +152,7 @@ impl SkiApp {
 
         // The categories slide away as the window narrows, like the places in the main window
         let sidebar_visible = ui.available_width() >= SETTINGS_SIDEBAR_BREAKPOINT;
-        let sidebar_t = material::animate(&ctx, egui::Id::unique("set_sidebar_anim"), sidebar_visible);
+        let sidebar_t = material::animate_for(&ctx, egui::Id::unique("set_sidebar_anim"), sidebar_visible, material::GLIDE);
         settings_log(&ctx, ui.available_width(), sidebar_visible, sidebar_t);
         if sidebar_t > 0.001 {
         chrome::sidebar(ui, "set_categories", chrome::SIDEBAR_WIDTH * sidebar_t, &theme, |ui| {

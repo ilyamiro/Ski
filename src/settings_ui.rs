@@ -443,9 +443,10 @@ impl SkiApp {
         let column = full.min(PAGE_WIDTH);
         let side = ((full - column) / 2.0).floor();
         let started = std::time::Instant::now();
-        let enter_t = material::animate_enter(&ctx, ui.make_persistent_id(("set_tab_enter", *tab)), material::ANIM_FAST);
-        ui.set_opacity(ui.opacity() * enter_t);
-        egui::ScrollArea::vertical()
+        // A page rises into place as the category changes
+        let enter_t = material::animate_enter(&ctx, ui.make_persistent_id(("set_tab_enter", *tab)), material::DRIFT).min(1.0);
+        let center = ui.max_rect().center();
+        material::displaced(ui, egui::vec2(0.0, (1.0 - enter_t) * 18.0), center, 1.0, enter_t, |ui| egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt(("set_scroll", *tab))
             .show(ui, |ui| {
@@ -470,7 +471,7 @@ impl SkiApp {
                         ui.add_space(8.0);
                     });
                 });
-            });
+            }));
         // Left from a row that starts at the page's edge goes back to the category list
         let pane = ui.min_rect();
         let took = started.elapsed();

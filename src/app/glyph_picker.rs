@@ -91,6 +91,8 @@ impl SkiApp {
                 resp
             });
         cancelled |= scrim.inner.clicked();
+        // Not scaled, only faded out with the card
+        material::popout(ctx, scrim.response.layer_id, screen.center(), 1.0, true);
 
         let width = (screen.width() - 32.0).clamp(240.0, CARD_WIDTH);
         let height = (screen.height() - 48.0).clamp(300.0, CARD_HEIGHT);
@@ -172,9 +174,12 @@ impl SkiApp {
                                     for &&Glyph { char: c, name, .. } in glyphs.iter().skip(row * per_row).take(per_row) {
                                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(CELL, CELL), egui::Sense::click());
                                         let selected = picker.chosen == Some(c);
-                                        if selected || resp.hovered() {
-                                            let fill = if selected { theme.surface2 } else { theme.surface0 };
-                                            ui.painter().rect_filled(rect.shrink(3.0), egui::CornerRadius::same(material::radius_md()), fill);
+                                        let id = egui::Id::unique("gp_cell").with(c);
+                                        let lit = material::animate_for(ui.ctx(), id, selected || resp.hovered(), material::ANIM_FAST);
+                                        if lit > 0.0 {
+                                            let on = material::bounce(ui.ctx(), id.with("on"), selected);
+                                            let fill = material::lerp_color(theme.surface0, theme.surface2, on);
+                                            ui.painter().rect_filled(rect.shrink(4.0 - on), egui::CornerRadius::same(material::radius_md()), fill.gamma_multiply(lit));
                                         }
                                         let color = if selected { accent } else { theme.text };
                                         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, c, icons::font(22.0), color);
@@ -207,6 +212,7 @@ impl SkiApp {
                         });
                     });
             });
+        material::popout(ctx, card.response.layer_id, card.response.rect.center(), 0.92, true);
         // Tab and the arrow keys stay in the card
         ctx.memory_mut(|m| m.set_modal_layer(card.response.layer_id));
         ctx.move_to_top(card.response.layer_id);

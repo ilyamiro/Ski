@@ -266,7 +266,7 @@ impl SkiApp {
         let area = egui::Area::new(egui::Id::unique("jobs_popover"))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::RIGHT_TOP)
-            .fixed_pos(egui::pos2((anchor.right() + 4.0).min(screen.right() - 8.0), anchor.bottom() + POPUP_GAP - (1.0 - t) * 8.0))
+            .fixed_pos(egui::pos2((anchor.right() + 4.0).min(screen.right() - 8.0), anchor.bottom() + POPUP_GAP))
             .interactable(self.jobs_popover)
             .show(ctx, |ui| {
                 ui.set_opacity(t);
@@ -289,6 +289,7 @@ impl SkiApp {
                     });
             });
         let rect = area.response.rect;
+        material::popout(ctx, area.response.layer_id, rect.clamp(anchor.center()), 0.88, self.jobs_popover);
         if self.jobs_popover {
             // Tab and the arrow keys stay in the popover; a press on the header button only closes it
             ctx.memory_mut(|m| m.set_modal_layer(area.response.layer_id));

@@ -18,6 +18,7 @@ mod settings_window;
 pub(crate) use settings_window::{settings_trace, wake_windows};
 mod theme_editor;
 mod jobs_ui;
+mod listing_motion;
 mod network_ui;
 mod perms;
 mod plugin_ui;
@@ -425,6 +426,8 @@ struct Toast {
 /// A context menu that was just closed, kept on screen while it fades away.
 struct MenuGhost {
     origin: egui::Pos2,
+    /// The spot that was clicked, which the menu shrinks back into.
+    from: egui::Pos2,
     groups: Vec<Vec<MenuEntry>>,
     open_label: Option<String>,
 }
@@ -708,8 +711,17 @@ pub struct SkiApp {
     theme_picker: Option<&'static str>,
     /// What the editor is working on; kept while it fades out.
     theme_draft: Option<theme_editor::ThemeDraft>,
-    /// The selection summary the pill still shows while it fades out.
-    pill_text: String,
+    motion: listing_motion::ListingMotion,
+    /// How far the listing is scrolled, and how far each folder was when it was left.
+    scrolled: f32,
+    scrolled_at: HashMap<PathBuf, f32>,
+    /// Where the listing of a folder just arrived at starts out, until it is first drawn.
+    landing: Option<f32>,
+    /// The spot the open dialog grew out of.
+    dialog_from: Option<egui::Pos2>,
+    /// The folders the path bar showed last, and those just left, which fade out of it.
+    crumbs_shown: Vec<ShownCrumb>,
+    crumbs_leaving: Vec<ShownCrumb>,
     sizes: folder_sizes::SizeScheduler,
     /// Rows of `items` on screen after the last frame, so their folders are measured first.
     visible_rows: std::ops::Range<usize>,
@@ -758,6 +770,7 @@ pub struct SkiApp {
 impl SkiApp {
     pub fn new(initial_path: PathBuf, theme: SerpantinumTheme, settings: Settings, ctx: &egui::Context) -> Self {
         apps::preload();
+        ctx.add_plugin(material::Popouts::default());
         crate::ui::fonts::preload();
         // Ctrl+= / Ctrl+- resize icons (see `zoom_icons`), not the whole interface
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -879,7 +892,13 @@ impl SkiApp {
             theme_editor: false,
             theme_picker: None,
             theme_draft: None,
-            pill_text: String::new(),
+            motion: listing_motion::ListingMotion::default(),
+            scrolled: 0.0,
+            scrolled_at: HashMap::new(),
+            landing: None,
+            dialog_from: None,
+            crumbs_shown: Vec::new(),
+            crumbs_leaving: Vec::new(),
             sizes: Default::default(),
             visible_rows: 0..0,
             grid_cols: 1,
@@ -923,12 +942,13 @@ impl SkiApp {
 
         let canonical = if is_virtual(&target) { target } else { target.canonicalize().unwrap_or(target) };
         if is_virtual(&canonical) || canonical.is_dir() {
+            let toward = if canonical.starts_with(&self.current_path) { 1.0 } else { 0.0 };
             self.back_history.push(self.current_path.clone());
             self.forward_history.clear();
             if !is_virtual(&canonical) {
                 recent::record(&canonical);
             }
-            self.arrive(canonical);
+            self.arrive(canonical, toward, false);
         } else {
             self.open_file(&canonical);
         }
@@ -949,10 +969,22 @@ impl SkiApp {
     }
 
     /// Switch to `path` after the history was updated: reset everything that belonged to the old place.
-    fn arrive(&mut self, path: PathBuf) {
+    /// `toward` is the side it lies on, and `again` tells it was on show before (Back and Forward).
+    fn arrive(&mut self, path: PathBuf, toward: f32, again: bool) {
         self.sizes.cancel_all();
-        self.restore_selection = None;
-        self.current_path = path;
+        let left = std::mem::replace(&mut self.current_path, path);
+        // Coming out of a folder, it is selected and in view, as it was when it was opened
+        let child = left.strip_prefix(&self.current_path).ok().and_then(|rest| rest.components().next()).map(|c| self.current_path.join(c));
+        self.landing = Some(if again || child.is_some() { self.scrolled_at.get(&self.current_path).copied().unwrap_or(0.0) } else { 0.0 });
+        self.scrolled_at.insert(left, std::mem::take(&mut self.scrolled));
+        // That was about the folder just left
+        self.scroll_to_selected = false;
+        self.restore_selection = child.clone().filter(|_| self.chooser.is_none()).map(|c| (vec![c.clone()], Some(c), false));
+        match child {
+            Some(child) => self.motion.close(child),
+            None if self.motion.open(&self.current_path) => {}
+            None => self.motion.go(toward),
+        }
         if !self.in_recent() {
             self.settings.last_dir = Some(self.current_path.clone());
             if self.settings.remember_view_per_folder && self.chooser.is_none()
@@ -1011,14 +1043,14 @@ impl SkiApp {
     pub fn go_back(&mut self) {
         if let Some(prev) = self.back_history.pop() {
             self.forward_history.push(self.current_path.clone());
-            self.arrive(prev);
+            self.arrive(prev, -1.0, true);
         }
     }
 
     pub fn go_forward(&mut self) {
         if let Some(next) = self.forward_history.pop() {
             self.back_history.push(self.current_path.clone());
-            self.arrive(next);
+            self.arrive(next, 1.0, true);
         }
     }
 
@@ -1410,6 +1442,9 @@ impl SkiApp {
         }
         let what = Self::describe_count(&paths);
         let message = if cut { trf("Cut {}", &[&what]) } else { trf("Copied {}", &[&what]) };
+        for path in &paths {
+            self.motion.pulse(path);
+        }
         self.clipboard = Some((paths, cut));
         self.set_toast(message);
     }
@@ -1820,7 +1855,7 @@ impl SkiApp {
         crate::i18n::set_language(crate::i18n::resolve(&self.settings.language));
         material::set_animations(self.settings.animations);
         crate::ui::icon_style::set(self.settings.icon_style);
-        ctx.all_styles_mut(|s| s.animation_time = material::dur(material::ANIM));
+        ctx.all_styles_mut(|s| s.animation_time = material::dur(material::FADE_SECONDS));
         // Ski's step for a wheel notch, times the setting
         let speed = self.settings.scroll_speed;
         let speed = if speed.is_finite() { speed.clamp(*crate::settings::SCROLL_SPEED_RANGE.start(), *crate::settings::SCROLL_SPEED_RANGE.end()) } else { crate::settings::SCROLL_SPEED_DEFAULT };
@@ -1829,7 +1864,7 @@ impl SkiApp {
         // Each window keeps its own input clock, so the fade, stepped by whichever window draws, runs on one shared clock
         static CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         let now = CLOCK.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
-        let dur_s = material::dur(material::ANIM);
+        let dur_s = material::dur(material::FADE_SECONDS);
         if self.theme_dirty {
             self.theme_dirty = false;
             self.from_theme = self.theme;
@@ -1933,6 +1968,11 @@ impl SkiApp {
                 }
             }
         }
+    }
+
+    fn toggle_hidden(&mut self) {
+        self.show_hidden = !self.show_hidden;
+        self.reread_items();
     }
 
     fn is_act_pressed(&self, ctx: &egui::Context, act: crate::keymap::Action) -> bool {
@@ -2079,6 +2119,7 @@ impl SkiApp {
             self.last_cursor = Some(new_idx);
         } else {
             self.selected_index = Some(new_idx);
+            self.motion.step();
         }
         self.scroll_to_selected = true;
     }
@@ -2164,6 +2205,14 @@ impl SkiApp {
             self.go_forward();
         }
         self.handle_drops(ctx);
+
+        // The name field of a dialog has the focus, and to a text field Ctrl+H is Backspace. Only with
+        // Ctrl: a plain key bound to this is a letter of the name
+        if self.chooser.is_some() && ctx.egui_wants_keyboard_input() && ctx.input(|i| i.modifiers.command) && self.is_act_pressed(ctx, crate::keymap::Action::ToggleHidden) {
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { pressed: true, modifiers, .. } if modifiers.command)));
+            self.toggle_hidden();
+            return;
+        }
 
         if ctx.egui_wants_keyboard_input() {
             // Down leaves the search field for the results, where every arrow walks them as in a folder;
@@ -2331,8 +2380,7 @@ impl SkiApp {
         }
 
         if self.is_act_pressed(ctx, crate::keymap::Action::ToggleHidden) {
-            self.show_hidden = !self.show_hidden;
-            self.reread_items();
+            self.toggle_hidden();
             handled = true;
         }
 
@@ -2598,6 +2646,31 @@ struct Crumb {
     path: PathBuf,
 }
 
+/// A folder as the path bar drew it, with where its name began and when it was left.
+struct ShownCrumb {
+    path: PathBuf,
+    label: String,
+    x: f32,
+    left: f64,
+}
+
+/// Where a folder just arrived at starts out scrolled: at `landing`, how it was left, unless the
+/// file selected in it (`focus`, from the top) would be out of view.
+fn landing_offset(landing: f32, focus: Option<egui::Rangef>, content: f32, view: f32) -> f32 {
+    let end = (content - view).max(0.0);
+    let at = landing.clamp(0.0, end);
+    match focus {
+        Some(row) if row.min < at || row.max > at + view => (row.center() - view / 2.0).clamp(0.0, end),
+        _ => at,
+    }
+}
+
+/// From one floating pill at the bottom of the listing to the next one above it.
+const PILL_STEP: f32 = 36.0;
+
+/// Seconds a folder that was left takes to fade out of the path bar.
+const CRUMB_FADE: f64 = 0.18;
+
 /// Width of context menus; wide enough for a label next to its shortcut.
 const MENU_WIDTH: f32 = 264.0;
 
@@ -2736,7 +2809,8 @@ impl eframe::App for SkiApp {
             }
         }
 
-        let title = format!("{} — Ski", self.location_name());
+        // A dialog keeps the title the app asking for a file gave it
+        let title = self.chooser.as_ref().and_then(|c| c.spec.title.clone()).unwrap_or_else(|| format!("{} — Ski", self.location_name()));
         if title != self.window_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;
@@ -2751,7 +2825,7 @@ impl eframe::App for SkiApp {
 
         let window_width = ui.available_width();
         let sidebar_visible = self.settings.show_sidebar && (window_width >= SIDEBAR_BREAKPOINT);
-        let sidebar_t = material::animate(ui.ctx(), egui::Id::unique("sidebar_panel_anim"), sidebar_visible);
+        let sidebar_t = material::animate_for(ui.ctx(), egui::Id::unique("sidebar_panel_anim"), sidebar_visible, material::GLIDE);
 
         if sidebar_t > 0.001 {
             let theme = self.theme;
@@ -2832,7 +2906,6 @@ impl eframe::App for SkiApp {
                 };
                 material::empty_state(ui, &self.theme, icon, title, hint);
             } else {
-                // No fade between the views: switching is instant
                 match self.view_mode {
                     ViewMode::List => self.render_list_view(ui),
                     ViewMode::Grid => self.render_grid_view(ui),
@@ -3003,13 +3076,18 @@ impl SkiApp {
                 let pill_radius = if self.show_search { egui::CornerRadius::same(material::radius_md()) } else { material::pill(title_rect) };
                 ui.painter().rect_filled(material::snap(ui.painter(), title_rect), pill_radius, pill_fill);
 
-                if self.show_search {
-                    self.render_search_field(ui, title_rect);
-                } else if self.is_editing_path {
-                    self.render_path_field(ui, title_rect);
-                } else {
-                    self.render_title(ui, title_rect, &title_resp);
-                }
+                let mode = (self.show_search, self.is_editing_path);
+                let come = material::animate_enter(ui.ctx(), egui::Id::unique("top_pill_mode").with(mode), material::GLIDE).min(1.0);
+                let rise = egui::vec2(0.0, (1.0 - come) * if editing_top_pill { 8.0 } else { -8.0 });
+                material::displaced(ui, rise, title_rect.center(), 1.0, come, |ui| {
+                    if self.show_search {
+                        self.render_search_field(ui, title_rect);
+                    } else if self.is_editing_path {
+                        self.render_path_field(ui, title_rect);
+                    } else {
+                        self.render_title(ui, title_rect, &title_resp);
+                    }
+                });
 
                 if show_search_btn {
                     let icon = if self.show_search { icons::CLOSE } else { icons::SEARCH };
@@ -3250,9 +3328,8 @@ impl SkiApp {
                                 let name = full.rsplit('/').next().unwrap_or(full);
                                 let selected = self.path_suggestion_sel == Some(i);
                                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
-                                if selected || resp.hovered() {
-                                    ui.painter().rect_filled(rect, egui::CornerRadius::same(material::radius_md()), theme.surface2);
-                                }
+                                let lit = material::animate_for(ui.ctx(), resp.id.with("lit"), selected || resp.hovered(), material::ANIM_FAST);
+                                ui.painter().rect_filled(rect, egui::CornerRadius::same(material::radius_md()), theme.surface2.gamma_multiply(lit));
                                 if selected {
                                     resp.scroll_to_me(None);
                                 }
@@ -3270,6 +3347,7 @@ impl SkiApp {
                         });
                     });
             });
+        material::popout(ctx, area.response.layer_id, area.response.rect.center_top(), 0.94, true);
         self.path_popup_rect = Some(area.response.rect);
         clicked
     }
@@ -3324,7 +3402,8 @@ impl SkiApp {
             let fx = material::fx(ui, id, &resp, true, &material::FxSpec::CLICK);
             let r = material::scaled(cell, fx.scale);
             material::paint_fill(ui.painter(), r, material::pill(r), material::row_layer(&theme, &fx), &fx);
-            (resp, material::lerp_color(if current { theme.text } else { theme.subtext1 }, theme.text, fx.hover.max(fx.press)))
+            let current = material::animate(ui.ctx(), id.with("current"), current);
+            (resp, material::lerp_color(theme.subtext1, theme.text, current.max(fx.hover).max(fx.press)))
         };
         let chevron = |ui: &egui::Ui, x: f32| {
             material::paint_icon(ui.painter(), egui::pos2(x + sep / 2.0, cy), icons::CHEVRON_RIGHT, material::ICON_XS, theme.with_alpha(theme.subtext1, 140));
@@ -3337,33 +3416,59 @@ impl SkiApp {
             if resp.clicked() {
                 go = Some(target);
             }
-            x += 32.0;
-            chevron(ui, x);
-            x += sep;
+            x += 32.0 + sep;
         }
         let last = crumbs.len().saturating_sub(1);
         let mut crumb_zones = Vec::new();
+        let mut shown = Vec::new();
+        let tx_of = |cell: egui::Rect| cell.left() + 10.0;
+        let painted_folded = x > rect.left() + CRUMB_INSET;
         for (i, (crumb, w)) in crumbs.iter().zip(&widths).enumerate() {
+            // A folder just entered joins the path from the left
+            let come = material::animate_enter(ui.ctx(), egui::Id::unique("crumb_enter").with(&crumb.path), material::GLIDE).min(1.0);
+            let opacity = ui.opacity();
+            ui.set_opacity(opacity * come);
+            let slide = egui::vec2((come - 1.0) * 14.0, 0.0);
+            if i > 0 || painted_folded {
+                chevron(ui, x - sep + slide.x);
+            }
             let cell = egui::Rect::from_min_size(egui::pos2(x, cy - CRUMB_HEIGHT / 2.0), egui::vec2(*w, CRUMB_HEIGHT));
             let (resp, color) = crumb_button(ui, ui.make_persistent_id(("crumb", &crumb.path)), cell, i == last);
+            shown.push(ShownCrumb { path: crumb.path.clone(), label: crumb.label.clone(), x: tx_of(cell), left: 0.0 });
             crumb_zones.push(dnd::DropZone { rect: cell, dest: crumb.path.clone() });
-            let mut tx = cell.left() + 10.0;
+            let mut tx = tx_of(cell);
             if let Some(icon) = crumb.icon {
-                material::paint_icon(ui.painter(), egui::pos2(tx + 8.0, cy), icon, material::ICON_MD, color);
+                material::paint_icon(ui.painter(), egui::pos2(tx + 8.0 + slide.x, cy), icon, material::ICON_MD, color);
                 tx += CRUMB_ICON_STEP;
             }
             let mut job = egui::text::LayoutJob::simple_singleline(crumb.label.clone(), font.clone(), color);
             job.wrap = egui::text::TextWrapping::truncate_at_width((cell.right() - 10.0 - tx).max(10.0));
             let galley = ui.painter().layout_job(job);
-            ui.painter().galley(egui::pos2(tx, cy - galley.size().y / 2.0), galley, color);
+            ui.painter().galley(egui::pos2(tx, cy - galley.size().y / 2.0) + slide, galley, color);
+            ui.set_opacity(opacity);
             if resp.clicked() {
                 if i == last { edit = true } else { go = Some(crumb.path.clone()) }
             }
-            x += w;
-            if i != last {
-                chevron(ui, x);
-                x += sep;
+            x += w + sep;
+        }
+
+        // Folders just left go the way they came
+        let now = ui.input(|i| i.time);
+        for mut crumb in std::mem::replace(&mut self.crumbs_shown, shown) {
+            if crumb.path != self.current_path && crumb.path.starts_with(&self.current_path) && material::animations_enabled() {
+                crumb.left = now;
+                self.crumbs_leaving.push(crumb);
             }
+        }
+        self.crumbs_leaving.retain(|c| c.x > x && now - c.left < CRUMB_FADE);
+        for crumb in &self.crumbs_leaving {
+            let left = 1.0 - ((now - crumb.left) / CRUMB_FADE) as f32;
+            let at = crumb.x - (1.0 - left) * 10.0;
+            let color = theme.text.gamma_multiply(left * left);
+            material::paint_icon(ui.painter(), egui::pos2(at - 10.0 - sep / 2.0, cy), icons::CHEVRON_RIGHT, material::ICON_XS, theme.with_alpha(theme.subtext1, (140.0 * left * left) as u8));
+            let galley = material::truncated(ui, &crumb.label, material::FONT_SUBTITLE, color, (rect.right() - 16.0 - at).max(10.0));
+            ui.painter().galley(egui::pos2(at, cy - galley.size().y / 2.0), galley, color);
+            ui.ctx().request_repaint();
         }
 
         self.drop_zones.extend(crumb_zones);
@@ -3507,7 +3612,10 @@ impl SkiApp {
                             _ => FileItem::from_path(pin).map_or(icons::FILE, |i| i.file_type.icon()),
                         };
                         let tint = is_dir.then(|| crate::fs::places::folder_color(pin)).flatten().map(|[r, g, b]| egui::Color32::from_rgb(r, g, b));
-                        let resp = material::nav_item_tinted(ui, ("pin", pin), icon, tint, &name, &self.theme, selected);
+                        // Dragged to another place in the list, the others make way
+                        let at = material::animate_value(ui.ctx(), egui::Id::unique("pin_place").with(pin), idx as f32, material::GLIDE);
+                        let way = egui::vec2(0.0, (at - idx as f32) * (material::ENTRY_HEIGHT + ui.spacing().item_spacing.y));
+                        let resp = material::displaced(ui, way, egui::Pos2::ZERO, 1.0, 1.0, |ui| material::nav_item_tinted(ui, ("pin", pin), icon, tint, &name, &self.theme, selected));
                         rects.push(resp.rect);
                         if is_dir {
                             zones.push(dnd::DropZone { rect: resp.rect, dest: pin.clone() });
@@ -3744,6 +3852,8 @@ impl SkiApp {
                 self.navigate_to(item.path);
             }
         } else {
+            // The program takes a moment to show up, so the file itself answers first
+            self.motion.pulse(&item.path);
             self.open_file(&item.path);
         }
     }
@@ -3761,10 +3871,29 @@ impl SkiApp {
         })
     }
 
+    /// Which listing is on show, so its motion can tell a new one from a change to the same.
+    fn listing_place(&self) -> listing_motion::Place {
+        (self.tabs[self.active_tab].id, self.current_path.clone(), !self.search_query.trim().is_empty())
+    }
+
+    /// The tint of the selected file while it follows the keyboard from one file to the next.
+    /// Returns whether it stands in for the file's own.
+    fn paint_gliding_tint(&self, ui: &egui::Ui, motion: &mut listing_motion::ListingMotion, slot_of: impl Fn(usize) -> egui::Rect) -> bool {
+        let one = self.selected_index.filter(|i| self.selection.len() == 1 && self.selection.contains(i));
+        let tint = motion.gliding(ui.ctx(), one.map(|i| (i, slot_of(i))));
+        if let Some(rect) = tint {
+            ui.painter().rect_filled(rect, egui::CornerRadius::same(material::radius_md()), self.theme.tint(material::ALPHA_SEL_BG));
+        }
+        tint.is_some()
+    }
+
     fn render_list_view(&mut self, ui: &mut egui::Ui) {
         let mut opened: Option<FileItem> = None;
         let should_scroll = std::mem::take(&mut self.scroll_to_selected);
-        let row_height = material::animate_value(ui.ctx(), egui::Id::unique("list_row_height"), self.settings.density.row_height(), material::ANIM);
+        let landing = self.landing.take();
+        let place = self.listing_place();
+        let mut motion = std::mem::take(&mut self.motion);
+        let row_height = material::animate_value(ui.ctx(), egui::Id::unique("list_row_height"), self.settings.density.row_height(), material::DRIFT);
         let show_thumbs = self.settings.show_thumbnails;
 
         if !self.in_recent()
@@ -3789,19 +3918,38 @@ impl SkiApp {
         let mut item_rects: Vec<(usize, egui::Rect)> = Vec::with_capacity(self.items.len());
         let mut scroll_delta = 0.0;
         let tab_scroll_id = ("files_scroll", self.tabs[self.active_tab].id);
-        let scroll_out = egui::ScrollArea::vertical().id_salt(tab_scroll_id).auto_shrink([false, false]).show(ui, |ui| {
+        let mut scroll = egui::ScrollArea::vertical().id_salt(tab_scroll_id).auto_shrink([false, false]);
+        let step = row_height + 1.0;
+        let pill_room = self.pill_room();
+        let focus = self.selected_index.map(|i| egui::Rangef::new(i as f32 * step, i as f32 * step + row_height + pill_room));
+        if let Some(landing) = landing {
+            // The scroll area still goes by the length of the last folder, and would spring back to its end
+            egui::scroll_area::State::default().store(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new(tab_scroll_id)));
+            scroll = scroll.vertical_scroll_offset(landing_offset(landing, focus, self.items.len() as f32 * step - 1.0 + pill_room, ui.available_height()));
+        }
+        let scroll_out = scroll.show(ui, |ui| {
             let gap = 1.0;
             let width = ui.available_width();
             // The whole column is taken at once and every row sits at a position computed from its index,
             // so rows out of view cost nothing: a big folder no longer walks the layout once per row each frame
             let total = (self.items.len() as f32 * (row_height + gap) - gap).max(0.0);
-            let (_, area) = ui.allocate_space(egui::vec2(width, total));
+            let (_, area) = ui.allocate_space(egui::vec2(width, total + pill_room));
             let clip = ui.clip_rect();
             item_rects.extend((0..self.items.len()).map(|idx| {
                 (idx, egui::Rect::from_min_size(egui::pos2(area.left(), area.top() + idx as f32 * (row_height + gap)), egui::vec2(width, row_height)))
             }));
             let first = (((clip.top() - area.top()) / (row_height + gap)).floor().max(0.0) as usize).min(self.items.len());
             let last = (((clip.bottom() - area.top()) / (row_height + gap)).ceil().max(0.0) as usize).min(self.items.len());
+            let slot_of = |idx: usize| item_rects[idx].1;
+            motion.begin(ui.ctx(), place, (ViewMode::List, 1, egui::Vec2::ZERO), area.min, &self.items, slot_of);
+            let carried = self.paint_gliding_tint(ui, &mut motion, slot_of);
+            for (item, slot, pose) in motion.leaving() {
+                let mut ghost = ui.new_child(egui::UiBuilder::new().max_rect(slot).id_salt(("gone", &item.path)).disabled());
+                let thumb = thumb_for(&self.thumbs, &self.folder_icons, item, show_thumbs);
+                material::displaced(&mut ghost, pose.offset, slot.center(), 1.0, pose.alpha, |ui| {
+                    file_row(ui, 0, item, &self.theme, false, false, false, false, thumb, None, &self.columns, &self.settings.column_widths, slot.height())
+                });
+            }
             // A selected row the view must scroll to is built even out of view, so it can ask for the scroll
             let wanted: Vec<usize> = if should_scroll { self.selection.iter().copied().filter(|i| !(first..last).contains(i) && *i < self.items.len()).collect() } else { Vec::new() };
             for idx in (first..last).chain(wanted) {
@@ -3811,13 +3959,19 @@ impl SkiApp {
                 let is_cut = cut.contains(&item.path);
                 let hint = self.path_hint(item);
                 let thumb = thumb_for(&self.thumbs, &self.folder_icons, item, show_thumbs);
-                let resp = ui
-                    .scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| {
-                        file_row(ui, idx, item, &self.theme, selected, is_cut, should_scroll, thumb, hint.as_deref(), &self.columns, &self.settings.column_widths, row_height)
-                    })
-                    .inner;
-                let resp = item_tooltip(resp, item);
-                plugin_ui::paint_marks(ui, &self.theme, &self.plugins.marks(item), egui::pos2(resp.rect.left() + 38.0, resp.rect.center().y + 9.0), egui::pos2(resp.rect.left() + 13.0, resp.rect.center().y + 12.0));
+                let icon = slot.left_center() + egui::vec2(material::ROW_ICON_X, 0.0);
+                let pose = motion.pose(item, idx, slot, icon, idx.saturating_sub(first));
+                // Rows keep their size: on something this wide, growing would push the columns sideways
+                let resp = material::displaced(ui, pose.offset, icon, 1.0, pose.alpha, |ui| {
+                    let resp = ui
+                        .scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| {
+                            file_row(ui, idx, item, &self.theme, selected, !carried, is_cut, should_scroll, thumb, hint.as_deref(), &self.columns, &self.settings.column_widths, row_height)
+                        })
+                        .inner;
+                    plugin_ui::paint_marks(ui, &self.theme, &self.plugins.marks(item), egui::pos2(resp.rect.left() + 38.0, resp.rect.center().y + 9.0), egui::pos2(resp.rect.left() + 13.0, resp.rect.center().y + 12.0));
+                    resp
+                });
+                let resp = item_tooltip(resp, item, &self.popup_theme, thumb);
                 let mods = ui.input(|i| i.modifiers);
                 if resp.clicked() {
                     if self.settings.single_click_open && !mods.command && !mods.shift {
@@ -3846,6 +4000,9 @@ impl SkiApp {
             }
         });
 
+        motion.end(ui.ctx());
+        self.motion = motion;
+        self.scrolled = scroll_out.state.clamped_offset().y;
         self.visible_rows = folder_sizes::visible_rows(&item_rects, scroll_out.inner_rect);
         self.prioritize_previews();
         let drag_consumed = self.handle_drag_select(ui, scroll_out.inner_rect, scroll_out.state.clamped_offset().y, scroll_delta, &item_rects);
@@ -3870,7 +4027,11 @@ impl SkiApp {
     fn render_grid_view(&mut self, ui: &mut egui::Ui) {
         let mut opened: Option<FileItem> = None;
         let should_scroll = std::mem::take(&mut self.scroll_to_selected);
-        // Cells follow the setting at once: animating them would reflow every tile on every frame
+        let landing = self.landing.take();
+        let place = self.listing_place();
+        let mut motion = std::mem::take(&mut self.motion);
+        // Cells follow the setting at once, and `motion` carries the tiles over: animating the cells
+        // themselves would reflow every tile on every frame
         let (cell_w, cell_h) = self.settings.grid_size.cell_size();
         let cell = egui::vec2(cell_w, cell_h);
         let grid_size = self.settings.grid_size;
@@ -3887,25 +4048,46 @@ impl SkiApp {
         let mut item_rects: Vec<(usize, egui::Rect)> = Vec::with_capacity(self.items.len());
         let mut scroll_delta = 0.0;
         let tab_scroll_id = ("files_scroll", self.tabs[self.active_tab].id);
-        let scroll_out = egui::ScrollArea::vertical().id_salt(tab_scroll_id).auto_shrink([false, false]).show(ui, |ui| {
-            let spacing = 4.0;
-            let cols = ((ui.available_width() + spacing) / (cell.x + spacing)).floor().max(1.0) as usize;
+        let mut scroll = egui::ScrollArea::vertical().id_salt(tab_scroll_id).auto_shrink([false, false]);
+        let spacing = 4.0;
+        let cols_in = |width: f32| ((width + spacing) / (cell.x + spacing)).floor().max(1.0) as usize;
+        let cols = cols_in(ui.available_width());
+        let step = cell.y + spacing;
+        let pill_room = self.pill_room();
+        let focus = self.selected_index.map(|i| (i / cols) as f32 * step).map(|top| egui::Rangef::new(top, top + cell.y + pill_room));
+        if let Some(landing) = landing {
+            // The scroll area still goes by the length of the last folder, and would spring back to its end
+            egui::scroll_area::State::default().store(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new(tab_scroll_id)));
+            scroll = scroll.vertical_scroll_offset(landing_offset(landing, focus, self.items.len().div_ceil(cols) as f32 * step + pill_room, ui.available_height()));
+        }
+        let scroll_out = scroll.show(ui, |ui| {
+            let cols = cols_in(ui.available_width());
             // Leftover width is shared between the columns, so the grid fills the view like Nautilus does
             let gap = ((ui.available_width() - cols as f32 * cell.x) / cols as f32).max(spacing);
             // Every tile sits at a position computed from its row and column, never from its neighbours
-            self.grid_cols = cols;
             let rows = self.items.len().div_ceil(cols);
-            let (_, area) = ui.allocate_space(egui::vec2(ui.available_width(), rows as f32 * (cell.y + spacing)));
+            let (_, area) = ui.allocate_space(egui::vec2(ui.available_width(), rows as f32 * (cell.y + spacing) + pill_room));
             let clip = ui.clip_rect();
+            let slot_of = |idx: usize| {
+                let (row, col) = (idx / cols, idx % cols);
+                let origin = egui::pos2(area.left() + gap / 2.0 + col as f32 * (cell.x + gap), area.top() + row as f32 * (cell.y + spacing));
+                egui::Rect::from_min_size(origin, cell)
+            };
+            motion.begin(ui.ctx(), place, (ViewMode::Grid, cols, cell), area.min, &self.items, slot_of);
+            let carried = self.paint_gliding_tint(ui, &mut motion, slot_of);
+            for (item, slot, pose) in motion.leaving() {
+                let mut ghost = ui.new_child(egui::UiBuilder::new().max_rect(slot).id_salt(("gone", &item.path)).disabled());
+                let thumb = thumb_for(&self.thumbs, &self.folder_icons, item, show_thumbs);
+                material::displaced(&mut ghost, pose.offset, slot.center(), pose.scale, pose.alpha, |ui| {
+                    file_tile(ui, 0, item, &self.theme, false, false, false, false, thumb, grid_size, grid_lines)
+                });
+            }
+            let first_row = ((clip.top() - area.top()) / (cell.y + spacing)).max(0.0) as usize;
 
             for (row_idx, row) in self.items.chunks(cols).enumerate() {
                 for (col_idx, item) in row.iter().enumerate() {
-                    let origin = egui::pos2(
-                        area.left() + gap / 2.0 + col_idx as f32 * (cell.x + gap),
-                        area.top() + row_idx as f32 * (cell.y + spacing),
-                    );
-                    let slot = egui::Rect::from_min_size(origin, cell);
                     let idx = row_idx * cols + col_idx;
+                    let slot = slot_of(idx);
                     let selected = self.selection.contains(&idx);
                     // Tiles out of view only keep their place; building every tile of a big folder each frame is what made it lag
                     if !slot.intersects(clip) && !(selected && should_scroll) {
@@ -3914,14 +4096,19 @@ impl SkiApp {
                     }
                     let is_cut = cut.contains(&item.path);
                     let thumb = thumb_for(&self.thumbs, &self.folder_icons, item, show_thumbs);
-                    let resp = ui
-                        .scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| {
-                            file_tile(ui, idx, item, &self.theme, selected, is_cut, should_scroll, thumb, grid_size, grid_lines)
-                        })
-                        .inner;
-                    let resp = item_tooltip(resp, item);
+                    let picture = slot.center_top() + egui::vec2(0.0, 12.0 + grid_size.picture_size() * 0.5);
+                    let pose = motion.pose(item, idx, slot, picture, row_idx.saturating_sub(first_row) + col_idx);
+                    let resp = material::displaced(ui, pose.offset, picture, pose.scale, pose.alpha, |ui| {
+                        let resp = ui
+                            .scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| {
+                                file_tile(ui, idx, item, &self.theme, selected, !carried, is_cut, should_scroll, thumb, grid_size, grid_lines)
+                            })
+                            .inner;
+                        plugin_ui::paint_marks(ui, &self.theme, &self.plugins.marks(item), egui::pos2(resp.rect.right() - 12.0, resp.rect.top() + 12.0), egui::pos2(resp.rect.left() + 14.0, resp.rect.top() + 12.0));
+                        resp
+                    });
+                    let resp = item_tooltip(resp, item, &self.popup_theme, thumb);
                     item_rects.push((idx, resp.rect));
-                    plugin_ui::paint_marks(ui, &self.theme, &self.plugins.marks(item), egui::pos2(resp.rect.right() - 12.0, resp.rect.top() + 12.0), egui::pos2(resp.rect.left() + 14.0, resp.rect.top() + 12.0));
                     let mods = ui.input(|i| i.modifiers);
                     if resp.clicked() {
                         if self.settings.single_click_open && !mods.command && !mods.shift {
@@ -3949,8 +4136,13 @@ impl SkiApp {
             {
                 scroll_delta = Self::drag_auto_scroll(ui, ui.clip_rect(), drag.current_screen.y);
             }
+            cols
         });
 
+        self.grid_cols = scroll_out.inner;
+        motion.end(ui.ctx());
+        self.motion = motion;
+        self.scrolled = scroll_out.state.clamped_offset().y;
         self.visible_rows = folder_sizes::visible_rows(&item_rects, scroll_out.inner_rect);
         self.prioritize_previews();
         let drag_consumed = self.handle_drag_select(ui, scroll_out.inner_rect, scroll_out.state.clamped_offset().y, scroll_delta, &item_rects);
@@ -4160,23 +4352,28 @@ impl SkiApp {
         Some(text)
     }
 
+    /// Room kept free under the last item, so the listing scrolls clear of the pills floating over its
+    /// bottom. The one for the selection counts even with nothing selected: a click must not move the end.
+    fn pill_room(&self) -> f32 {
+        let (left, statuses) = if self.settings.show_status_bar { (1, self.plugins.statuses().len()) } else { (0, 0) };
+        match left.max(statuses + usize::from(self.clipboard.is_some())) {
+            0 => 0.0,
+            pills => pills as f32 * PILL_STEP + 8.0,
+        }
+    }
+
     /// Floating pill over the lower left of the listing, there only while something is selected;
     /// a second one on the right while files wait to be pasted. Clicks pass through both.
     fn render_selection_pill(&mut self, ctx: &egui::Context, area: egui::Rect) {
         let theme = self.theme;
         let summary = self.selection_summary().filter(|_| self.settings.show_status_bar);
-        if let Some(text) = &summary {
-            self.pill_text.clone_from(text);
-        }
-        let t = material::animate(ctx, egui::Id::unique("selection_pill"), summary.is_some());
-        let pill = |id: &'static str, pos: egui::Pos2, align: egui::Align2, t: f32, icon: Option<&str>, text: &str| {
-            egui::Area::new(egui::Id::unique(id))
+        let pill = |id: egui::Id, pos: egui::Pos2, align: egui::Align2, icon: Option<&str>, text: &str| {
+            let area = egui::Area::new(id)
                 .order(egui::Order::Foreground)
                 .pivot(align)
-                .fixed_pos(pos + egui::vec2(0.0, (1.0 - t) * 6.0))
+                .fixed_pos(pos)
                 .interactable(false)
                 .show(ctx, |ui| {
-                    ui.set_opacity(t);
                     egui::Frame::new()
                         .fill(theme.surface1)
                         .corner_radius(egui::CornerRadius::same(material::radius_md()))
@@ -4192,20 +4389,22 @@ impl SkiApp {
                             });
                         });
                 });
+            material::popout(ctx, area.response.layer_id, pos, 0.85, true);
         };
-        if t > 0.001 {
-            pill("selection_pill_area", area.left_bottom() + egui::vec2(14.0, -12.0), egui::Align2::LEFT_BOTTOM, t, None, &self.pill_text);
+        if let Some(text) = &summary {
+            pill(egui::Id::unique("selection_pill_area"), area.left_bottom() + egui::vec2(14.0, -12.0), egui::Align2::LEFT_BOTTOM, None, text);
         }
         // Plugin status (the git branch) sits in the corner; the clipboard pill stacks above it
         let statuses = if self.settings.show_status_bar { self.plugins.statuses() } else { Vec::new() };
         for (i, status) in statuses.iter().enumerate() {
-            let pos = area.right_bottom() + egui::vec2(-14.0, -12.0 - 36.0 * i as f32);
-            pill("plugin_status_area", pos, egui::Align2::RIGHT_BOTTOM, 1.0, Some(status.icon), &status.text);
+            let pos = area.right_bottom() + egui::vec2(-14.0, -12.0 - PILL_STEP * i as f32);
+            pill(egui::Id::unique("plugin_status_area").with(i), pos, egui::Align2::RIGHT_BOTTOM, Some(status.icon), &status.text);
         }
         if let Some((paths, cut)) = &self.clipboard {
             let (label, icon) = if *cut { (trf("{} ready to move", &[&paths.len()]), icons::CUT) } else { (trf("{} ready to copy", &[&paths.len()]), icons::COPY) };
-            let lift = 36.0 * statuses.len() as f32;
-            pill("clipboard_pill_area", area.right_bottom() + egui::vec2(-14.0, -12.0 - lift), egui::Align2::RIGHT_BOTTOM, 1.0, Some(icon), &label);
+            let lift = PILL_STEP * statuses.len() as f32;
+            let lift = material::animate_value(ctx, egui::Id::unique("clipboard_pill_lift"), lift, material::GLIDE);
+            pill(egui::Id::unique("clipboard_pill_area"), area.right_bottom() + egui::vec2(-14.0, -12.0 - lift), egui::Align2::RIGHT_BOTTOM, Some(icon), &label);
         }
     }
 
@@ -4241,10 +4440,10 @@ impl SkiApp {
             self.status_toast = None;
             return;
         }
-        let (message, has_action) = (toast.message.clone(), toast.action.is_some());
+        let (message, has_action, since) = (toast.message.clone(), toast.action.is_some(), toast.since);
         let mut act = false;
         let theme = self.theme;
-        egui::Area::new(egui::Id::unique("toast"))
+        let area = egui::Area::new(egui::Id::unique("toast"))
             .order(egui::Order::Tooltip)
             .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -40.0 + (1.0 - t) * 14.0))
             .interactable(has_action && !toast.leaving)
@@ -4267,6 +4466,13 @@ impl SkiApp {
                         });
                     });
             });
+        // One message right after another nods, or the change would go unnoticed
+        let shown = egui::Id::unique("toast_shown");
+        if ctx.data(|d| d.get_temp::<std::time::Instant>(shown)).is_some_and(|before| before != since) && t > 0.5 {
+            material::push(ctx, area.response.layer_id.id.with("popout"), 6.0);
+        }
+        ctx.data_mut(|d| d.insert_temp(shown, since));
+        material::popout(ctx, area.response.layer_id, area.response.rect.center_bottom(), 0.86, open);
         if act
             && let Some(toast) = self.status_toast.as_mut()
             && let Some(action) = toast.action.take() {
@@ -4290,17 +4496,13 @@ impl SkiApp {
         let max_height = (screen.height() - 80.0).max(160.0);
         let mut reload = false;
 
-        // Fades in while sliding down from the button; closing plays the same motion backwards.
+        // Fades in while growing out of the button; closing plays the same motion backwards.
         let area = egui::Area::new(egui::Id::unique("settings_popup"))
             .order(egui::Order::Foreground)
             // Pinned by its top-right corner at a known width, so the first frame (size not yet
-            // measured) lands where the later ones do. It never rises above the button, or it
-            // would swallow clicks meant for the button while closing.
+            // measured) lands where the later ones do.
             .pivot(egui::Align2::RIGHT_TOP)
-            .fixed_pos(egui::pos2(
-                self.settings_button_rect.right(),
-                self.settings_button_rect.bottom() + POPUP_GAP - (1.0 - t) * 8.0,
-            ))
+            .fixed_pos(self.settings_button_rect.right_bottom() + egui::vec2(0.0, POPUP_GAP))
             .interactable(self.show_settings)
             .show(ctx, |ui| {
                 ui.set_opacity(t);
@@ -4321,6 +4523,7 @@ impl SkiApp {
 
         // Click outside closes the popup (the settings button handles its own toggle).
         let rect = area.response.rect;
+        material::popout(ctx, area.response.layer_id, rect.right_top(), 0.88, self.show_settings);
         let outside_press = self.show_settings
             && ctx.input(|i| {
                 i.pointer.any_pressed()
@@ -4606,6 +4809,7 @@ impl SkiApp {
                     self.items[idx] = item;
                 }
         } else {
+            self.motion.rename(path, &target);
             self.items.retain(|i| i.path != path);
             self.add_listed(&target);
         }
@@ -5319,7 +5523,7 @@ impl SkiApp {
         let t = material::animate(ctx, egui::Id::unique("context_menu_anim"), self.menu.is_some());
         let live = self.menu.as_ref().map(|m| (m.pos, m.target.clone(), m.open_label.clone()));
         let interactive = live.is_some();
-        let (origin, groups, open_label) = if let Some((pos, target, open_label)) = live {
+        let (origin, from, groups, open_label) = if let Some((pos, target, open_label)) = live {
             let mut groups = self.menu_entries(&target);
             groups.retain(|g| !g.is_empty());
             let count: usize = groups.iter().map(Vec::len).sum();
@@ -5331,10 +5535,10 @@ impl SkiApp {
                 pos.x.min(screen.right() - MENU_WIDTH - 8.0).max(8.0),
                 pos.y.min(screen.bottom() - height - 8.0).max(8.0),
             );
-            self.menu_ghost = Some(MenuGhost { origin, groups: groups.clone(), open_label: open_label.clone() });
-            (origin, groups, open_label)
+            self.menu_ghost = Some(MenuGhost { origin, from: pos, groups: groups.clone(), open_label: open_label.clone() });
+            (origin, pos, groups, open_label)
         } else if let Some(ghost) = self.menu_ghost.as_ref().filter(|_| t > 0.0) {
-            (ghost.origin, ghost.groups.clone(), ghost.open_label.clone())
+            (ghost.origin, ghost.from, ghost.groups.clone(), ghost.open_label.clone())
         } else {
             self.menu_ghost = None;
             return;
@@ -5348,7 +5552,7 @@ impl SkiApp {
         let mut sub_hover: Option<Option<(usize, usize, egui::Rect)>> = None;
         let area = egui::Area::new(egui::Id::unique("context_menu"))
             .order(egui::Order::Foreground)
-            .fixed_pos(origin + egui::vec2(0.0, (1.0 - t) * -8.0))
+            .fixed_pos(origin)
             .interactable(interactive)
             .show(ctx, |ui| {
                 ui.set_opacity(t);
@@ -5402,6 +5606,8 @@ impl SkiApp {
             });
 
         let rect = area.response.rect;
+        // Grows out of the spot that was clicked
+        material::popout(ctx, area.response.layer_id, rect.clamp(from), 0.88, interactive);
 
         // The pointer resting on a submenu entry opens its flyout; moving to another entry closes it,
         // unless the pointer is already inside the flyout
@@ -5455,7 +5661,10 @@ impl SkiApp {
                                 });
                             });
                     });
-                flyout_rect = Some(fly.response.rect);
+                let side = fly.response.rect;
+                let hinge = egui::pos2(if side.left() >= rect.right() { side.left() } else { side.right() }, row_top);
+                material::popout(ctx, fly.response.layer_id, side.clamp(hinge), 0.88, true);
+                flyout_rect = Some(side);
             }
         }
         self.menu_sub_rect = flyout_rect;
@@ -5526,6 +5735,13 @@ impl SkiApp {
         let fresh = is_open && self.dialog_kind != Some(kind);
         self.dialog_kind = is_open.then_some(kind);
         material::set_dialog_fresh(ctx, fresh);
+        if fresh {
+            // Out of the menu entry or button that was clicked, if that is what opened it
+            self.dialog_from = ctx.input(|i| i.pointer.interact_pos().filter(|_| i.pointer.time_since_last_click() < 0.3));
+        }
+        if let Dialog::QuickLook { item, .. } = &dialog {
+            self.dialog_from = self.motion.place_of(&item.path).map(|slot| slot.left_center() + egui::vec2(material::ROW_ICON_X, 0.0));
+        }
 
         // The fields in dialogs are single-line, so Up and Down leave them for the next row
         // instead of just jumping the caret to either end of the text
@@ -5588,7 +5804,7 @@ impl SkiApp {
                         // An Area only offers the height it had last frame; let content grow again (search filters, folder scans)
                         ui.set_max_height(screen.height() - 40.0);
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 8.0);
-                        close |= match &mut dialog {
+                        close |= material::gliding_height(ui, "dialog_height", |ui| match &mut dialog {
                             Dialog::Create { .. } => self.create_dialog_contents(ui, &mut dialog),
                             Dialog::Rename { .. } => self.rename_dialog_contents(ui, &mut dialog),
                             Dialog::Confirm { .. } => self.confirm_dialog_contents(ui, &mut dialog),
@@ -5608,9 +5824,12 @@ impl SkiApp {
                             Dialog::Login { .. } => self.login_dialog_contents(ui, &mut dialog),
                             Dialog::NetQuestion { .. } => self.net_question_contents(ui, &mut dialog),
                             Dialog::EditServer { .. } => self.edit_server_contents(ui, &mut dialog),
-                        };
+                        });
                     });
             });
+
+        let card = dialog_area.response.rect;
+        material::popout(ctx, dialog_area.response.layer_id, self.dialog_from.map_or(card.center(), |from| card.clamp(from)), 0.92, is_open);
 
         // Tab and the arrow keys stay inside the dialog
         if is_open {
@@ -6786,25 +7005,56 @@ fn paint_badge(ui: &egui::Ui, theme: &SerpantinumTheme, badge: Badge, center: eg
     painter.text(center, egui::Align2::CENTER_CENTER, badge.letter, egui::FontId::proportional(9.5), theme.base);
 }
 
-/// Hovering a file or folder shows its full name, which a tile or row may have cut short, with its
-/// type, size and when it was last changed.
-fn item_tooltip(resp: egui::Response, item: &FileItem) -> egui::Response {
-    resp.on_hover_ui(|ui| {
-        ui.set_max_width(360.0);
-        ui.add(egui::Label::new(egui::RichText::new(&item.name).strong()).wrap());
-        egui::Grid::new("item_tooltip").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
-            let rows = [
-                (tr("Type"), crate::fs::props::describe(item)),
-                (tr("Size"), item.formatted_size()),
-                (tr("Modified"), crate::fs::props::format_datetime(item.modified)),
-            ];
-            for (label, value) in rows {
-                ui.weak(label);
-                ui.label(value);
+/// Resting on a file or folder shows a small card with its preview or icon, its full name, which a
+/// tile or row may have cut short, its type, size and when it was last changed. The card grows out
+/// of the spot where the pointer rests and shrinks back into it.
+fn item_tooltip(resp: egui::Response, item: &FileItem, theme: &SerpantinumTheme, thumb: Option<&egui::TextureHandle>) -> egui::Response {
+    const ICON: f32 = 40.0;
+    const WIDTH: f32 = 300.0;
+    /// Clear of the pointer itself.
+    const GAP: f32 = 16.0;
+    // It stays where the pointer came to rest, also when that moves on along the row
+    let spot = resp.id.with("tooltip_spot");
+    if resp.hovered() && !resp.is_tooltip_open() && let Some(pos) = resp.ctx.input(|i| i.pointer.hover_pos()) {
+        resp.ctx.data_mut(|d| d.insert_temp(spot, pos));
+    }
+    let at = resp.ctx.data(|d| d.get_temp::<egui::Pos2>(spot)).unwrap_or(resp.rect.center());
+    let mut tooltip = egui::Tooltip::for_enabled(&resp).gap(GAP).width(WIDTH);
+    tooltip.popup = tooltip.popup.at_position(at).frame(
+        egui::Frame::new()
+            .fill(theme.surface0)
+            .corner_radius(egui::CornerRadius::same(material::radius_container()))
+            .shadow(resp.ctx.global_style().visuals.popup_shadow)
+            .inner_margin(egui::Margin::same(12)),
+    );
+    let shown = tooltip.show(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(12.0, 4.0);
+        let text = |text: &str, size: f32, color: egui::Color32| egui::RichText::new(text).size(size).color(color);
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(ICON), egui::Sense::hover());
+            match thumb {
+                Some(tex) => material::paint_thumb(ui, tex, rect, material::radius_sm()),
+                None => material::paint_item_icon(ui.painter(), item, rect.center(), ICON * 0.8, material::item_icon_animated(item, theme, 0.0), 1.0),
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add(egui::Label::new(text(&item.name, material::FONT_BODY, theme.text).strong()).wrap());
+                ui.add(egui::Label::new(text(&crate::fs::props::describe(item), material::FONT_CAPTION, theme.subtext1)).wrap());
+            });
+        });
+        ui.add_space(4.0);
+        egui::Grid::new("item_tooltip").num_columns(2).spacing([12.0, 4.0]).min_col_width(ICON).show(ui, |ui| {
+            for (label, value) in [(tr("Size"), item.formatted_size()), (tr("Modified"), crate::fs::props::format_datetime(item.modified))] {
+                ui.label(text(label, material::FONT_CAPTION, theme.subtext0));
+                ui.label(text(&value, material::FONT_CAPTION, theme.text));
                 ui.end_row();
             }
         });
-    })
+    });
+    if let Some(card) = shown.map(|s| s.response) {
+        material::popout(&resp.ctx, card.layer_id, card.rect.clamp(at), 0.88, true);
+    }
+    resp
 }
 
 /// Thumbnail for a row: the image itself, or a folder's custom icon.
@@ -7542,6 +7792,41 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
     #[test]
+    fn the_last_item_scrolls_clear_of_the_selection_pill() {
+        use eframe::App;
+        let base = std::env::temp_dir().join(format!("ski_pill_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        for i in 0..200 {
+            std::fs::write(base.join(format!("{i:03}.txt")), "x").unwrap();
+        }
+        for view in [ViewMode::List, ViewMode::Grid] {
+            let ctx = egui::Context::default();
+            let mut app = SkiApp::new(base.clone(), SerpantinumTheme::default(), Settings::default(), &ctx);
+            // Whole frames save the settings and follow the file, which here would be the user's own
+            app.settings_unreadable = true;
+            app.settings_watch = None;
+            app.reload_items();
+            app.view_mode = view;
+            app.select_path(&base.join("199.txt"));
+            let mut frame = eframe::Frame::_new_kittest();
+            for i in 0..60 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))),
+                    time: Some(i as f64 / 10.0),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| app.ui(ui, &mut frame));
+                out.textures_delta.clear();
+            }
+            let pill = ctx.memory(|m| m.area_rect(egui::Id::unique("selection_pill_area"))).unwrap();
+            let last = app.last_item_rects.last().unwrap().1;
+            assert!(last.bottom() <= pill.top(), "{view:?}: {last:?} is under {pill:?}");
+            assert!(last.bottom() > pill.top() - 20.0, "{view:?}: {last:?} is far above {pill:?}");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+    #[test]
     fn type_to_filter_takes_the_first_letter_even_when_it_is_a_vim_key() {
         use eframe::App;
         let base = std::env::temp_dir().join(format!("ski_ttf_test_{}", std::process::id()));
@@ -7624,6 +7909,57 @@ mod tests {
         std::fs::remove_dir_all(&inner).unwrap();
         assert!(settle(&mut app, &|a| a.current_path == work.canonicalize().unwrap()));
         std::fs::remove_dir_all(&work).unwrap();
+    }
+
+    /// Going into a folder starts at its top, and coming back finds the listing where it was left,
+    /// with the folder selected, also when the inner one is too short to be scrolled that far.
+    #[test]
+    fn coming_back_from_a_folder_finds_it_where_it_was() {
+        let base = std::env::temp_dir().join(format!("ski_app_back_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for n in 0..100 {
+            std::fs::create_dir_all(base.join(format!("d{n:02}"))).unwrap();
+        }
+        let base = base.canonicalize().unwrap();
+        let inner = base.join("d90");
+        for n in 0..30 {
+            std::fs::write(inner.join(format!("{n}.txt")), "x").unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut app = SkiApp::new(base.clone(), SerpantinumTheme::default(), Settings::default(), &ctx);
+        crate::ui::fonts::install(&ctx, None);
+        let mut time = 0.0;
+        let mut frames = |app: &mut SkiApp| {
+            for _ in 0..60 {
+                time += 0.016;
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0))),
+                    time: Some(time),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| match app.view_mode {
+                    ViewMode::List => app.render_list_view(ui),
+                    ViewMode::Grid => app.render_grid_view(ui),
+                });
+                out.textures_delta.clear();
+            }
+        };
+        for mode in [ViewMode::List, ViewMode::Grid] {
+            app.view_mode = mode;
+            app.select_path(&inner);
+            frames(&mut app);
+            let left = app.scrolled;
+            assert!(left > 500.0);
+            app.navigate_to(inner.clone());
+            frames(&mut app);
+            assert_eq!(app.scrolled, 0.0);
+            assert!(app.selected_paths().is_empty());
+            app.go_back();
+            frames(&mut app);
+            assert!((app.scrolled - left).abs() < 1.0, "{} was {left}", app.scrolled);
+            assert_eq!(app.selected_paths(), vec![inner.clone()]);
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     /// A parked tab keeps following its folder, so switching back shows the current files at once,

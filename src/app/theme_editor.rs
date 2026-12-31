@@ -133,6 +133,7 @@ impl SkiApp {
                         exit = self.theme_editor_contents(ui, inner.y);
                     });
             });
+        material::popout(ctx, card.response.layer_id, card.response.rect.center(), 0.92, open);
         if open {
             // Tab and the arrow keys stay in the card, which a click on the backdrop must not sink under it
             ctx.memory_mut(|m| m.set_modal_layer(card.response.layer_id));
@@ -493,6 +494,8 @@ fn color_picker_popup(ctx: &egui::Context, theme: &SerpantinumTheme, key: &str, 
                 ui.painter().galley(egui::pos2(chip.right() + 12.0, footer.center().y - galley.size().y / 2.0), galley, theme.subtext0);
             });
     });
+
+    material::popout(ctx, popup.response.layer_id, popup.response.rect.clamp(anchor.center()), 0.88, true);
 
     if changed {
         let [r, g, b] = hsva.to_srgb();

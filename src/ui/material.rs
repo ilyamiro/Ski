@@ -1,7 +1,8 @@
 //! Flat Material 3 style widgets. Nothing here draws a stroke: shape and state are
 //! communicated purely through fill colors (tonal surfaces and state layers). The one exception
-//! is the keyboard focus ring, which only shows while the keyboard drives the interface.
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+//! is the focus ring, which only shows on a text field being typed in and while the keyboard drives
+//! the interface.
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use eframe::egui::{
     self, text::LayoutJob, text::TextWrapping, Align2, Color32, CornerRadius, Pos2, Rect, Vec2,
@@ -71,174 +72,11 @@ pub const ALPHA_SEL_HOVER: u8 = 50;
 pub const ALPHA_DIVIDER: u8 = 24;
 
 /// Shared motion
-pub const ANIM: f32 = 0.25;
-pub const ANIM_FAST: f32 = 0.15;
+pub use super::motion::*;
+use super::motion::quad_out;
 
-static ANIMATIONS: AtomicBool = AtomicBool::new(true);
-
-pub fn set_animations(on: bool) {
-    ANIMATIONS.store(on, Ordering::Relaxed);
-}
-
-pub fn animations_enabled() -> bool {
-    ANIMATIONS.load(Ordering::Relaxed)
-}
-
-/// Duration after the "animations" preference: `d` seconds, or an instant jump.
-pub fn dur(d: f32) -> f32 {
-    if animations_enabled() { d } else { 0.0 }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct TweenState {
-    from: f32,
-    to: f32,
-    start_time: f64,
-    duration: f32,
-    last_pass: u64,
-}
-
-/// 0 -> 1 (or back) eased with the shared OutQuint curve and duration.
-/// Reversing mid-animation starts smoothly from the current visual value without jumping.
-pub fn animate(ctx: &egui::Context, id: egui::Id, target: bool) -> f32 {
-    animate_for(ctx, id, target, ANIM)
-}
-
-pub fn animate_for(ctx: &egui::Context, id: egui::Id, target: bool, seconds: f32) -> f32 {
-    animate_value(ctx, id, if target { 1.0 } else { 0.0 }, seconds)
-}
-
-/// Smoothly animates an `f32` toward `target` over `seconds` using `quint_out`.
-/// Mid-flight target changes continue seamlessly from the current interpolated value, and widgets
-/// that were off-screen or inside a closed container snap cleanly on re-appearance.
-pub fn animate_value(ctx: &egui::Context, id: egui::Id, target: f32, seconds: f32) -> f32 {
-    let dur_s = dur(seconds);
-    let pass = ctx.cumulative_pass_nr();
-    let (now, dt) = ctx.input(|i| (i.time, i.predicted_dt.clamp(0.001, 0.05) as f64));
-
-    if dur_s <= 0.0 || !target.is_finite() {
-        ctx.data_mut(|d| {
-            d.insert_temp(
-                id,
-                TweenState {
-                    from: target,
-                    to: target,
-                    start_time: now,
-                    duration: 0.0,
-                    last_pass: pass,
-                },
-            );
-        });
-        return target;
-    }
-
-    let existing = ctx.data(|d| d.get_temp::<TweenState>(id));
-    let Some(mut state) = existing.filter(|s| pass <= s.last_pass.saturating_add(2)) else {
-        ctx.data_mut(|d| {
-            d.insert_temp(
-                id,
-                TweenState {
-                    from: target,
-                    to: target,
-                    start_time: now,
-                    duration: dur_s,
-                    last_pass: pass,
-                },
-            );
-        });
-        return target;
-    };
-
-    let raw_t = if state.duration > 0.0 {
-        ((now - state.start_time) as f32 / state.duration).clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-
-    if (state.to - target).abs() > 1e-5 {
-        let prev_time = (now - dt * 0.5).max(state.start_time);
-        let prev_t = if state.duration > 0.0 {
-            ((prev_time - state.start_time) as f32 / state.duration).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        state.from = lerp(state.from, state.to, quint_out(prev_t));
-        state.to = target;
-        state.start_time = prev_time;
-        state.duration = dur_s;
-    } else if (state.duration - dur_s).abs() > 1e-5 && raw_t < 1.0 {
-        state.duration = dur_s;
-    }
-
-    let t = if state.duration > 0.0 {
-        ((now - state.start_time) as f32 / state.duration).clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    let mut current = lerp(state.from, state.to, quint_out(t));
-
-    state.last_pass = pass;
-    let done = (current - target).abs() <= 1e-4 || ((now - state.start_time) as f32 >= state.duration);
-    if done {
-        current = target;
-        state.from = target;
-        state.to = target;
-    } else {
-        ctx.request_repaint();
-    }
-    ctx.data_mut(|d| d.insert_temp(id, state));
-    current
-}
-
-/// Resets an animation's current value on this pass so the next `animate` / `animate_value` call
-/// transitions smoothly from `value`.
-pub fn reset_anim(ctx: &egui::Context, id: egui::Id, value: f32) {
-    let pass = ctx.cumulative_pass_nr();
-    let now = ctx.input(|i| i.time);
-    ctx.data_mut(|d| {
-        d.insert_temp(
-            id,
-            TweenState {
-                from: value,
-                to: value,
-                start_time: now,
-                duration: dur(ANIM),
-                last_pass: pass,
-            },
-        );
-    });
-}
-
-/// 0 -> 1 entrance progress whenever `id` newly appears on screen (was not rendered in the
-/// previous frame), used for view/tab/empty-state transitions.
-pub fn animate_enter(ctx: &egui::Context, id: egui::Id, seconds: f32) -> f32 {
-    let pass = ctx.cumulative_pass_nr();
-    if pass <= 1 || !animations_enabled() {
-        reset_anim(ctx, id, 1.0);
-        return 1.0;
-    }
-    let was_visible = ctx
-        .data(|d| d.get_temp::<TweenState>(id))
-        .is_some_and(|s| pass <= s.last_pass.saturating_add(2));
-    if !was_visible {
-        reset_anim(ctx, id, 0.0);
-    }
-    animate_value(ctx, id, 1.0, seconds)
-}
-
-pub fn quint_out(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(5)
-}
-
-fn quad_out(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t) * (1.0 - t)
-}
-
-/// Per-frame animation values for one interactive widget, mirroring the behaviour of
-/// Serpantinum's `IconButton.qml` / `ClickButton.qml`: OutQuint scale towards a hover / press
-/// target, a short pop on click, and a white flash that fades out.
+/// Per-frame animation values for one interactive widget: a springy scale towards a hover / press
+/// target, a kick on click, and a white flash that fades out.
 pub struct Fx {
     pub hover: f32,
     pub press: f32,
@@ -380,14 +218,6 @@ pub fn fx(ui: &egui::Ui, id: egui::Id, resp: &egui::Response, enabled: bool, spe
         f32::MAX
     };
 
-    // Click pop: up over 110ms (OutQuad), back over 420ms (OutQuint)
-    let pop = if elapsed < 0.11 {
-        1.0 + (spec.pop_scale - 1.0) * quad_out(elapsed / 0.11)
-    } else if elapsed < 0.53 {
-        1.0 + (spec.pop_scale - 1.0) * (1.0 - quint_out((elapsed - 0.11) / 0.42))
-    } else {
-        1.0
-    };
     // Flash: soft ramp over 25ms, then smooth decay over 375ms (OutExpo)
     let flash = if elapsed < 0.025 {
         lerp(0.24, 0.38, quad_out(elapsed / 0.025))
@@ -396,13 +226,47 @@ pub fn fx(ui: &egui::Ui, id: egui::Id, resp: &egui::Response, enabled: bool, spe
     } else {
         0.0
     };
-    if elapsed < 0.55 {
+    if elapsed < 0.4 {
         ctx.request_repaint();
     }
 
-    let base_scale = lerp(lerp(1.0, spec.hover_scale, hover), spec.press_scale, press);
-    let scale = base_scale * pop;
+    // Rows keep their size
+    let scale = if spec.pop_scale == 1.0 {
+        1.0
+    } else {
+        let target = match () {
+            _ if enabled && resp.is_pointer_button_down_on() => spec.press_scale,
+            _ if focused || enabled && resp.hovered() => spec.hover_scale,
+            _ => 1.0,
+        };
+        let scale = animate_value(ctx, id.with("scale"), target, BOUNCE);
+        if enabled && resp.clicked() {
+            // Even a click too quick to see the button go down makes it spring
+            push(ctx, id.with("scale"), (spec.pop_scale - 1.0) * 45.0);
+        }
+        scale
+    };
     Fx { hover, press, scale, flash, focus }
+}
+
+fn icon_lift_id(path: &std::path::Path) -> egui::Id {
+    egui::Id::unique(("icon_lift", path))
+}
+
+/// Springs the icon of a file on screen.
+pub fn pulse_icon(ctx: &egui::Context, path: &std::path::Path) {
+    push(ctx, icon_lift_id(path), 5.0);
+}
+
+/// Size (1 at rest) of a file's icon: it rises to the pointer and gives under a press.
+fn icon_lift(ctx: &egui::Context, item: &FileItem, resp: &egui::Response) -> f32 {
+    let target = match () {
+        _ if !animations_enabled() => 1.0,
+        _ if resp.is_pointer_button_down_on() => 0.9,
+        _ if resp.hovered() => 1.08,
+        _ => 1.0,
+    };
+    animate_value(ctx, icon_lift_id(&item.path), target, BOUNCE)
 }
 
 fn flash_color(flash: f32) -> Color32 {
@@ -463,6 +327,16 @@ fn menu_row_layer(theme: &SerpantinumTheme, fx: &Fx) -> Color32 {
     lerp_color(lerp_color(Color32::TRANSPARENT, theme.surface1, fx.hover), theme.surface2, fx.press)
 }
 
+/// Fill of a navigation entry: the hover layer, and the accent tint `grown` (0 to 1) of its width.
+pub(crate) fn paint_selection(painter: &egui::Painter, rect: Rect, grown: f32, theme: &SerpantinumTheme, fx: &Fx, sel_t: f32) {
+    if grown >= 1.0 || sel_t <= 0.0 {
+        return paint_fill(painter, rect, pill(rect), selectable_bg(theme, fx, sel_t), fx);
+    }
+    paint_fill(painter, rect, pill(rect), row_layer(theme, fx).gamma_multiply(1.0 - sel_t), fx);
+    let inner = Rect::from_center_size(rect.center(), Vec2::new(rect.width() * grown, rect.height()));
+    painter.rect_filled(inner, pill(inner), selectable_bg(theme, fx, 1.0).gamma_multiply(sel_t));
+}
+
 /// Row background that fades to the accent tint when selected.
 pub(crate) fn selectable_bg(theme: &SerpantinumTheme, fx: &Fx, sel_t: f32) -> Color32 {
     let sel_alpha = (ALPHA_SEL_BG as f32 + fx.hover * (ALPHA_SEL_HOVER - ALPHA_SEL_BG) as f32 + fx.press * 12.0).round() as u8;
@@ -476,6 +350,8 @@ pub(crate) fn scaled(rect: Rect, scale: f32) -> Rect {
 pub(crate) fn paint_fill(painter: &egui::Painter, rect: Rect, radius: CornerRadius, base: Color32, fx: &Fx) {
     // Snap static edges to whole device pixels, while preserving subpixel smoothness during scale transitions
     let rect = if (fx.scale - 1.0).abs() <= 1e-3 { snap(painter, rect) } else { rect };
+    // Pressing tightens the corners, the way Material's buttons change shape under the finger
+    let radius = if fx.press > 0.0 { radius * (1.0 - 0.4 * fx.press) } else { radius };
     if base.a() > 0 {
         painter.rect_filled(rect, radius, base);
     }
@@ -615,7 +491,7 @@ pub fn icon_button_tinted(
     let active_color = lerp_color(theme.subtext1, hover_color, fx.hover.max(fx.press * 0.5));
     let disabled_color = theme.with_alpha(theme.subtext1, 70);
     let color = lerp_color(disabled_color, active_color, en_t);
-    paint_icon(ui.painter(), rect.center(), icon, ICON_MD, color);
+    paint_icon(ui.painter(), rect.center(), icon, ICON_MD * icon_swap(ui.ctx(), id, icon), color);
 
     if tooltip.is_empty() { response } else { response.on_hover_text(tooltip) }
 }
@@ -649,7 +525,7 @@ pub fn filled_icon_button(
     paint_fill(ui.painter(), r, pill(r), lerp_color(idle, hovered, fx.hover.max(fx.press)), &fx);
 
     let color = if close { theme.text } else { lerp_color(theme.subtext1, accent.unwrap_or(theme.text), fx.hover.max(fx.press)) };
-    paint_icon(ui.painter(), rect.center(), icon, if close { 9.0 } else { (size * 0.42).round() }, color);
+    paint_icon(ui.painter(), rect.center(), icon, if close { 9.0 } else { (size * 0.42).round() * icon_swap(ui.ctx(), id, icon) }, color);
     if tooltip.is_empty() { response } else { response.on_hover_text(tooltip) }
 }
 
@@ -687,7 +563,7 @@ pub fn split_icon_button(
         let hovered = lerp_color(theme.surface1, theme.surface2, fx.press);
         paint_fill(ui.painter(), r, corners, lerp_color(Color32::TRANSPARENT, hovered, fx.hover.max(fx.press)), &fx);
         let color = lerp_color(theme.subtext1, theme.text, fx.hover.max(fx.press));
-        paint_icon(ui.painter(), rect.center(), glyph, if left { ICON_MD } else { ICON_XS }, color);
+        paint_icon(ui.painter(), rect.center(), glyph, if left { ICON_MD } else { ICON_XS } * icon_swap(ui.ctx(), id, glyph), color);
         if tip.is_empty() { response } else { response.on_hover_text(tip) }
     };
     let main = half(ui, (id_source, 0), icon, SPLIT_MAIN_W, true, tooltip);
@@ -947,18 +823,25 @@ pub fn segmented_sized(
         x += w;
     }
 
-    // The indicator glides to the selected cell with the same OutQuint curve as the text color
+    // The indicator glides to the selected cell, its front edge a little ahead of the back one
     let target = cells.get(selected).copied().unwrap_or(inner);
     let ctx = ui.ctx();
     // Animated relative to the control, so a popup that moves while it is being placed
     // doesn't make the indicator drift
-    let target_rel_x = target.left() - inner.left();
-    let target_w = target.width();
-    let rel_x = animate_value(ctx, id.with("ix"), target_rel_x, ANIM);
-    let iw = animate_value(ctx, id.with("iw"), target_w, ANIM);
-    let ix = inner.left() + rel_x;
-    let raw_indicator = Rect::from_min_size(Pos2::new(ix, inner.top()), Vec2::new(iw, inner.height()));
-    let at_rest = (rel_x - target_rel_x).abs() <= 0.05 && (iw - target_w).abs() <= 0.05;
+    let (to_l, to_r) = (target.left() - inner.left(), target.right() - inner.left());
+    // Which way it last went, kept until the choice changes again
+    let (_, rightward) = ctx.data_mut(|d| {
+        let went = d.get_temp_mut_or(id.with("way"), (to_l, true));
+        if went.0 != to_l {
+            *went = (to_l, to_l > went.0);
+        }
+        *went
+    });
+    let (l_spring, r_spring) = if rightward { (DRIFT, GLIDE) } else { (GLIDE, DRIFT) };
+    let l = animate_value(ctx, id.with("il"), to_l, l_spring);
+    let r = animate_value(ctx, id.with("ir"), to_r, r_spring).max(l + 1.0);
+    let raw_indicator = Rect::from_min_max(Pos2::new(inner.left() + l, inner.top()), Pos2::new(inner.left() + r, inner.bottom()));
+    let at_rest = (l - to_l).abs() <= 0.05 && (r - to_r).abs() <= 0.05;
     let indicator = if at_rest { snap(ui.painter(), raw_indicator) } else { raw_indicator };
     ui.painter().rect_filled(indicator, pill(indicator), blend_over(theme.surface1, theme.tint(52)));
 
@@ -1108,8 +991,9 @@ fn nav_item_sense(
     let sel_t = animate(ui.ctx(), id.with("sel"), selected);
     let r = scaled(rect, fx.scale);
 
-    // The same hover and selection fills as the rows of the file list
-    paint_fill(ui.painter(), r, pill(r), selectable_bg(theme, &fx, sel_t), &fx);
+    // The same hover and selection fills as the rows of the file list; the selection grows in
+    let grown = animate_value(ui.ctx(), id.with("grow"), if selected { 1.0 } else { 0.7 }, GLIDE).min(1.0);
+    paint_selection(ui.painter(), r, grown, theme, &fx, sel_t);
 
     let color = lerp_color(theme.subtext0, theme.text, fx.hover.max(sel_t));
     paint_icon(ui.painter(), Pos2::new(rect.left() + INSET_ICON, rect.center().y), icon, ICON_MD, icon_tint.unwrap_or(color));
@@ -1168,7 +1052,7 @@ pub fn item_icon_animated(item: &FileItem, theme: &SerpantinumTheme, sel_t: f32)
 }
 
 /// Paints a preview as a rounded picture that keeps its aspect ratio inside `rect`.
-fn paint_thumb(ui: &egui::Ui, tex: &egui::TextureHandle, rect: Rect, radius: u8) {
+pub(crate) fn paint_thumb(ui: &egui::Ui, tex: &egui::TextureHandle, rect: Rect, radius: u8) {
     let size = tex.size_vec2();
     let fit = (rect.width() / size.x).min(rect.height() / size.y);
     let shown = Rect::from_center_size(rect.center(), size * fit);
@@ -1180,7 +1064,7 @@ fn paint_thumb(ui: &egui::Ui, tex: &egui::TextureHandle, rect: Rect, radius: u8)
 /// Left edge of the name in a list row; the header lines its first label up with it.
 pub const ROW_NAME_X: f32 = 48.0;
 /// Center of a list row's icon, from the row's left edge.
-const ROW_ICON_X: f32 = 24.0;
+pub const ROW_ICON_X: f32 = 24.0;
 const ROW_PAD_RIGHT: f32 = 20.0;
 /// Narrowest the name may get before detail columns start dropping out.
 const ROW_NAME_MIN: f32 = 160.0;
@@ -1333,7 +1217,7 @@ pub fn list_header(
                 ui.painter(),
                 Pos2::new(text_rect.right() + 13.0, cell.center().y),
                 arrow,
-                ICON_XS,
+                ICON_XS * icon_swap(ui.ctx(), resp.id, arrow),
                 theme.mauve.gamma_multiply(active_t),
             );
         }
@@ -1380,6 +1264,7 @@ pub fn list_header(
 
 /// One row of the list view. Columns drop out as the row gets narrower.
 /// `path_hint` replaces size/date (used by search results to show where the file lives).
+/// `tinted` is false while the tint of the selection is drawn elsewhere, on its way between rows.
 #[allow(clippy::too_many_arguments)]
 pub fn file_row(
     ui: &mut egui::Ui,
@@ -1387,6 +1272,7 @@ pub fn file_row(
     item: &FileItem,
     theme: &SerpantinumTheme,
     selected: bool,
+    tinted: bool,
     cut: bool,
     should_scroll: bool,
     thumb: Option<&egui::TextureHandle>,
@@ -1404,7 +1290,7 @@ pub fn file_row(
     let r = scaled(rect, fx.scale);
 
     let bg = lerp_color(
-        selectable_bg(theme, &fx, sel_t),
+        selectable_bg(theme, &fx, if tinted { sel_t } else { 0.0 }),
         theme.with_alpha(theme.peach, 28),
         cut_t * (1.0 - sel_t * 0.5),
     );
@@ -1415,20 +1301,23 @@ pub fn file_row(
     let icon_size = (row_height * 0.52).round().clamp(16.0, 24.0);
     let k = icon_size / 24.0;
     let icon_center = Pos2::new(r.left() + ROW_ICON_X, r.center().y);
-    if thumb_t < 0.99 {
-        let (glyph, color) = item_icon_animated(item, theme, sel_t);
-        paint_item_icon(ui.painter(), item, icon_center, icon_size, (glyph, color), fade * (1.0 - thumb_t));
-    }
-    if let Some(tex) = thumb {
-        ui.scope(|ui| {
-            ui.set_opacity(ui.opacity() * fade * thumb_t);
-            paint_thumb(ui, tex, Rect::from_center_size(icon_center, Vec2::splat((row_height - 6.0).clamp(20.0, 32.0))), radius_sm());
-        });
-    }
-    if cut_t > 0.01 {
-        paint_cut_badge(ui.painter(), Pos2::new(icon_center.x + 11.0 * k, icon_center.y + 9.0 * k), 16.0 * k, cut_t, theme);
-    }
-    paint_item_badges(ui.painter(), item, Pos2::new(icon_center.x + 10.0 * k, icon_center.y - 9.0 * k), Pos2::new(icon_center.x - 10.0 * k, icon_center.y - 9.0 * k), 13.0 * k, theme, fade);
+    let lift = icon_lift(ui.ctx(), item, &response);
+    displaced(ui, Vec2::ZERO, icon_center, lift, 1.0, |ui| {
+        if thumb_t < 0.99 {
+            let (glyph, color) = item_icon_animated(item, theme, sel_t);
+            paint_item_icon(ui.painter(), item, icon_center, icon_size, (glyph, color), fade * (1.0 - thumb_t));
+        }
+        if let Some(tex) = thumb {
+            ui.scope(|ui| {
+                ui.set_opacity(ui.opacity() * fade * thumb_t);
+                paint_thumb(ui, tex, Rect::from_center_size(icon_center, Vec2::splat((row_height - 6.0).clamp(20.0, 32.0))), radius_sm());
+            });
+        }
+        if cut_t > 0.01 {
+            paint_cut_badge(ui.painter(), Pos2::new(icon_center.x + 11.0 * k, icon_center.y + 9.0 * k), 16.0 * k, cut_t, theme);
+        }
+        paint_item_badges(ui.painter(), item, Pos2::new(icon_center.x + 10.0 * k, icon_center.y - 9.0 * k), Pos2::new(icon_center.x - 10.0 * k, icon_center.y - 9.0 * k), 13.0 * k, theme, fade);
+    });
 
     let mut right = r.right() - ROW_PAD_RIGHT;
     let subtext_color = theme.subtext1.gamma_multiply(fade);
@@ -1549,7 +1438,7 @@ pub fn dropdown(
     paint_label(ui, rect.left() + 16.0, rect.center().y, shown, FONT_BODY, theme.text, rect.width() - 16.0 - 34.0);
     // Chevron that points up while the menu is open
     let c = Pos2::new(rect.right() - 20.0, rect.center().y);
-    let dy = if open { -2.5 } else { 2.5 };
+    let dy = 2.5 - 5.0 * bounce(ui.ctx(), id.with("chevron"), open);
     ui.painter().add(egui::Shape::convex_polygon(
         vec![Pos2::new(c.x - 5.0, c.y - dy), Pos2::new(c.x + 5.0, c.y - dy), Pos2::new(c.x, c.y + dy)],
         theme.subtext0,
@@ -1557,7 +1446,7 @@ pub fn dropdown(
     ));
 
     let mut changed = false;
-    egui::Popup::menu(&response)
+    let shown = egui::Popup::menu(&response)
         .gap(4.0)
         .frame(
             egui::Frame::new()
@@ -1586,6 +1475,11 @@ pub fn dropdown(
                 }
             }
         });
+    if let Some(menu) = shown {
+        // Unfolds away from the button, whichever side of it there was room on
+        let area = menu.response.rect;
+        popout(ui.ctx(), menu.response.layer_id, area.clamp(rect.center()), 0.88, true);
+    }
     changed
 }
 
@@ -1597,6 +1491,7 @@ pub fn file_tile(
     item: &FileItem,
     theme: &SerpantinumTheme,
     selected: bool,
+    tinted: bool,
     cut: bool,
     should_scroll: bool,
     thumb: Option<&egui::TextureHandle>,
@@ -1616,7 +1511,7 @@ pub fn file_tile(
     let r = scaled(rect, fx.scale);
 
     let bg = lerp_color(
-        selectable_bg(theme, &fx, sel_t),
+        selectable_bg(theme, &fx, if tinted { sel_t } else { 0.0 }),
         theme.with_alpha(theme.peach, 28),
         cut_t * (1.0 - sel_t * 0.5),
     );
@@ -1626,29 +1521,33 @@ pub fn file_tile(
     // Anchor layout positions to `rect` so multi-line text baselines stay rock-steady during hover/press scaling
     let picture = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + pic_sz * 0.5 + 12.0), Vec2::splat(pic_sz));
     let scaled_picture = scaled(picture, fx.scale);
-    if thumb_t < 0.99 {
-        let (glyph, color) = item_icon_animated(item, theme, sel_t);
-        paint_item_icon(ui.painter(), item, picture.center(), icon_sz * fx.scale, (glyph, color), fade * (1.0 - thumb_t));
-    }
-    if let Some(tex) = thumb {
-        ui.scope(|ui| {
-            ui.set_opacity(ui.opacity() * fade * thumb_t);
-            paint_thumb(ui, tex, scaled_picture, radius_sm());
-        });
-    }
-    if cut_t > 0.01 {
-        paint_cut_badge(ui.painter(), Pos2::new(picture.right() - 6.0, picture.bottom() - 6.0), 22.0, cut_t, theme);
-    }
-    let badge = (pic_sz * 0.22).clamp(14.0, 22.0);
-    paint_item_badges(
-        ui.painter(),
-        item,
-        Pos2::new(picture.right() - badge * 0.4, picture.top() + badge * 0.4),
-        Pos2::new(picture.left() + badge * 0.4, picture.top() + badge * 0.4),
-        badge,
-        theme,
-        fade,
-    );
+    // The picture is large, so it moves by half as much as the icon of a row
+    let lift = 1.0 + (icon_lift(ui.ctx(), item, &response) - 1.0) * 0.5;
+    displaced(ui, Vec2::ZERO, picture.center(), lift, 1.0, |ui| {
+        if thumb_t < 0.99 {
+            let (glyph, color) = item_icon_animated(item, theme, sel_t);
+            paint_item_icon(ui.painter(), item, picture.center(), icon_sz * fx.scale, (glyph, color), fade * (1.0 - thumb_t));
+        }
+        if let Some(tex) = thumb {
+            ui.scope(|ui| {
+                ui.set_opacity(ui.opacity() * fade * thumb_t);
+                paint_thumb(ui, tex, scaled_picture, radius_sm());
+            });
+        }
+        if cut_t > 0.01 {
+            paint_cut_badge(ui.painter(), Pos2::new(picture.right() - 6.0, picture.bottom() - 6.0), 22.0, cut_t, theme);
+        }
+        let badge = (pic_sz * 0.22).clamp(14.0, 22.0);
+        paint_item_badges(
+            ui.painter(),
+            item,
+            Pos2::new(picture.right() - badge * 0.4, picture.top() + badge * 0.4),
+            Pos2::new(picture.left() + badge * 0.4, picture.top() + badge * 0.4),
+            badge,
+            theme,
+            fade,
+        );
+    });
 
     // Names wrap over the configured lines and are centered under the picture, like Nautilus.
     // With halign Center the galley is centered on x = 0, so it is painted at the cell's center.
@@ -1728,7 +1627,7 @@ pub fn switch_row_with(
         None => paint_label(ui, text_x, rect.center().y, label, FONT_BODY, theme.text, room),
     }
 
-    paint_switch(ui, Pos2::new(rect.right() - 36.0, rect.center().y), t, fx.press, theme);
+    paint_switch(ui, Pos2::new(rect.right() - 36.0, rect.center().y), id, on, fx.press, theme);
     response
 }
 
@@ -1755,7 +1654,7 @@ pub fn check_row(
     let tick = Rect::from_center_size(Pos2::new(rect.right() - 28.0, rect.center().y), Vec2::splat(24.0 * lerp(1.0, 0.92, fx.press)));
     paint_fill(ui.painter(), tick, CornerRadius::same(radius_sm()), lerp_color(theme.surface2, theme.mauve, t), &fx);
     if t > 0.01 {
-        paint_icon(ui.painter(), tick.center(), icons::CHECK, 16.0 * (0.6 + 0.4 * t), on_color(theme, theme.mauve).gamma_multiply(t));
+        paint_icon(ui.painter(), tick.center(), icons::CHECK, 16.0 * (0.4 + 0.6 * bounce(ui.ctx(), id.with("tick"), on)), on_color(theme, theme.mauve).gamma_multiply(t));
     }
     response
 }
@@ -1812,7 +1711,7 @@ pub fn slider_row(
     if hover > 0.01 {
         painter.circle_filled(Pos2::new(x, y), handle_r + 6.0, theme.with_alpha(theme.mauve, (hover * if active { 52.0 } else { 34.0 }) as u8));
     }
-    painter.circle_filled(Pos2::new(x, y), handle_r - if active { 1.0 } else { 0.0 }, theme.mauve);
+    painter.circle_filled(Pos2::new(x, y), handle_r - 2.0 * bounce(ui.ctx(), id.with("grip"), active), theme.mauve);
 
     let galley = painter.layout_no_wrap(format!("{}{suffix}", *value), egui::FontId::proportional(FONT_BODY), theme.text);
     painter.galley(Pos2::new(rect.right() - 16.0 - galley.size().x, y - galley.size().y / 2.0), galley, theme.text);
@@ -1900,7 +1799,7 @@ pub fn marked_slider_row(
     if hover > 0.01 {
         painter.circle_filled(Pos2::new(x, y), handle_r + 6.0, theme.with_alpha(theme.mauve, (hover * if active { 52.0 } else { 34.0 }) as u8));
     }
-    painter.circle_filled(Pos2::new(x, y), handle_r - if active { 1.0 } else { 0.0 }, theme.mauve);
+    painter.circle_filled(Pos2::new(x, y), handle_r - 2.0 * bounce(ui.ctx(), id.with("grip"), active), theme.mauve);
 
     let shown = format!("{:.2}", *value);
     let shown = shown.trim_end_matches('0').trim_end_matches('.');
@@ -1912,12 +1811,15 @@ pub fn marked_slider_row(
 const SWITCH_W: f32 = 44.0;
 const SWITCH_H: f32 = 24.0;
 
-/// Flat on/off switch: a pill track and a round knob that slides and grows as it turns on, no glyphs.
-fn paint_switch(ui: &egui::Ui, center: Pos2, on: f32, press: f32, theme: &SerpantinumTheme) {
+/// Flat on/off switch: a pill track and a round knob that springs across, grows as it turns on and
+/// swells while it is held, no glyphs.
+fn paint_switch(ui: &egui::Ui, center: Pos2, id: egui::Id, on: bool, press: f32, theme: &SerpantinumTheme) {
+    let slide = bounce(ui.ctx(), id.with("knob"), on);
+    let on = animate(ui.ctx(), id.with("track"), on);
     let track = Rect::from_center_size(center, Vec2::new(SWITCH_W, SWITCH_H));
     ui.painter().rect_filled(track, CornerRadius::same((SWITCH_H / 2.0) as u8), lerp_color(theme.surface2, theme.mauve, on));
-    let knob_r = lerp(7.0, 8.5, on) + press * 1.0;
-    let knob_x = lerp(track.left() + SWITCH_H / 2.0, track.right() - SWITCH_H / 2.0, on);
+    let knob_r = lerp(7.0, 8.5, on) + press * 1.5;
+    let knob_x = lerp(track.left() + SWITCH_H / 2.0, track.right() - SWITCH_H / 2.0, slide);
     let knob = lerp_color(theme.subtext1, on_color(theme, theme.mauve), on);
     ui.painter().circle_filled(Pos2::new(knob_x, track.center().y), knob_r, knob);
 }
@@ -1947,7 +1849,7 @@ pub fn radio_row(
     let ring = lerp_color(lerp_color(theme.subtext1, theme.text, fx.hover), theme.mauve, t);
     ui.painter().circle_stroke(center, 9.0, egui::Stroke::new(2.0, ring));
     if t > 0.01 {
-        ui.painter().circle_filled(center, 5.0 * t, theme.mauve.gamma_multiply(t));
+        ui.painter().circle_filled(center, 5.0 * bounce(ui.ctx(), response.id.with("dot"), selected).max(0.0), theme.mauve.gamma_multiply(t));
     }
     paint_label(ui, rect.left() + 42.0, rect.center().y, label, FONT_BODY, theme.text, rect.width() - 52.0);
     response
@@ -1963,9 +1865,8 @@ pub fn toggle_row(
     on: bool,
 ) -> egui::Response {
     let (rect, response, fx) = menu_row_frame(ui, &id_source, theme);
-    let t = animate(ui.ctx(), response.id.with("on"), on);
     let switch_cx = rect.right() - 12.0 - SWITCH_W / 2.0;
-    paint_switch(ui, Pos2::new(switch_cx, rect.center().y), t, fx.press, theme);
+    paint_switch(ui, Pos2::new(switch_cx, rect.center().y), response.id, on, fx.press, theme);
     let mut room = rect.width() - 24.0 - SWITCH_W - 8.0;
     if let Some(hint) = hint {
         let galley = ui.painter().layout_no_wrap(hint.to_owned(), egui::FontId::proportional(FONT_CAPTION), theme.subtext1);
@@ -2155,6 +2056,33 @@ pub fn choice_row_with(
     ui.scope_builder(egui::UiBuilder::new().max_rect(seg_rect), |ui| segmented_sized(ui, id, options, selected, theme, Some(rect), fill, glyphs)).inner
 }
 
+/// Shows `add` in a space that glides to its height when that changes, instead of jumping.
+pub fn gliding_height<R>(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    if !animations_enabled() {
+        return add(ui);
+    }
+    let (id, ctx) = (egui::Id::unique(id), ui.ctx().clone());
+    let pass = ctx.cumulative_pass_nr();
+    let space = ui.available_rect_before_wrap();
+    // What it held when it was last open says nothing about now
+    let last = ctx.data(|d| d.get_temp::<(f32, u64)>(id)).filter(|(_, seen)| pass <= seen + 2).map(|(h, _)| h);
+    let shown = last.map(|h| animate_value(&ctx, id.with("glide"), h, GLIDE));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(space));
+    if let Some(shown) = shown {
+        // A little is left for outlines
+        let clip = ui.clip_rect();
+        child.set_clip_rect(clip.with_max_y(clip.bottom().min(space.top() + shown + 4.0)));
+    }
+    let result = add(&mut child);
+    let height = child.min_rect().height();
+    ctx.data_mut(|d| d.insert_temp(id, (height, pass)));
+    if last != Some(height) {
+        ctx.request_repaint();
+    }
+    ui.allocate_rect(Rect::from_min_size(space.min, Vec2::new(space.width(), shown.unwrap_or(height))), egui::Sense::hover());
+    result
+}
+
 /// Smoothly expands and collapses a vertical block of widgets when `open` toggles.
 pub fn collapsible(
     ui: &mut egui::Ui,
@@ -2163,7 +2091,7 @@ pub fn collapsible(
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
     let id = ui.make_persistent_id(id_source);
-    let t = animate(ui.ctx(), id.with("open"), open);
+    let t = animate_for(ui.ctx(), id.with("open"), open, GLIDE);
     if t <= 0.0 {
         return;
     }
@@ -2444,19 +2372,22 @@ pub fn divider(ui: &mut egui::Ui, theme: &SerpantinumTheme) {
 
 /// Input field frame with consistent surface color and corner radius.
 pub fn input_frame(theme: &SerpantinumTheme) -> egui::Frame {
-    egui::Frame::new()
-        .fill(theme.surface1)
-        .corner_radius(CornerRadius::same(radius_lg()))
-        // The text's line box keeps more room above the letters than below, so the content
-        // starts a little lower to look centered
-        .inner_margin(egui::Margin { left: 14, right: 14, top: 8 + INPUT_TEXT_DROP, bottom: 8 - INPUT_TEXT_DROP })
+    input_frame_padded(theme, 8)
 }
 
 /// `input_frame` that is `height` tall around a line of text `text_height` tall, to stand in a
 /// row of buttons, its text kept on the field's center the same way.
 pub fn input_frame_sized(theme: &SerpantinumTheme, height: f32, text_height: f32) -> egui::Frame {
-    let pad = ((height - text_height) / 2.0).max(INPUT_TEXT_DROP as f32).round() as i8;
-    input_frame(theme).inner_margin(egui::Margin { left: 14, right: 14, top: pad + INPUT_TEXT_DROP, bottom: pad - INPUT_TEXT_DROP })
+    input_frame_padded(theme, ((height - text_height) / 2.0).max(INPUT_TEXT_DROP as f32).round() as i8)
+}
+
+fn input_frame_padded(theme: &SerpantinumTheme, pad: i8) -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme.surface1)
+        .corner_radius(CornerRadius::same(radius_lg()))
+        // The text's line box keeps more room above the letters than below, so the content
+        // starts a little lower to look centered
+        .inner_margin(egui::Margin { left: 14, right: 14, top: pad + INPUT_TEXT_DROP, bottom: pad - INPUT_TEXT_DROP })
 }
 
 /// How far `input_frame` lowers its content so the text reads centered.
@@ -2475,7 +2406,8 @@ pub fn empty_state(ui: &mut egui::Ui, theme: &SerpantinumTheme, icon: &str, titl
     let t = animate_enter(ui.ctx(), id, ANIM);
     let rect = ui.max_rect();
     let center = rect.center() - Vec2::new(0.0, 16.0 - (1.0 - t) * 8.0);
-    paint_icon(ui.painter(), center - Vec2::new(0.0, 34.0), icon, 56.0, theme.surface2.gamma_multiply(t));
+    let size = 56.0 * animate_from(ui.ctx(), id.with("size"), if t < 1.0 { 0.8 } else { 1.0 }, 1.0, POP);
+    paint_icon(ui.painter(), center - Vec2::new(0.0, 34.0), icon, size, theme.surface2.gamma_multiply(t));
     ui.painter().text(
         center + Vec2::new(0.0, 12.0),
         Align2::CENTER_CENTER,
@@ -2542,7 +2474,7 @@ pub fn checkbox(ui: &mut egui::Ui, id_source: impl std::hash::Hash + std::fmt::D
     let fill = lerp_color(blend_over(off, hover_layer), theme.mauve, t);
     paint_fill(ui.painter(), r, CornerRadius::same(radius_sm()), fill.gamma_multiply(lerp(0.55, 1.0, en_t)), &fx);
     if t > 0.01 {
-        paint_icon(ui.painter(), r.center(), icons::CHECK, 16.0 * (0.6 + 0.4 * t), on_color(theme, theme.mauve).gamma_multiply(t * lerp(0.6, 1.0, en_t)));
+        paint_icon(ui.painter(), r.center(), icons::CHECK, 16.0 * (0.4 + 0.6 * bounce(ui.ctx(), id.with("tick"), on)), on_color(theme, theme.mauve).gamma_multiply(t * lerp(0.6, 1.0, en_t)));
     }
     response
 }
@@ -2556,7 +2488,7 @@ pub fn progress_bar(ui: &mut egui::Ui, id_source: impl std::hash::Hash + std::fm
     ui.painter().rect_filled(track, full(track), theme.surface2);
     match fraction {
         Some(f) => {
-            let f = animate_value(ui.ctx(), id, f.clamp(0.0, 1.0), ANIM);
+            let f = animate_value(ui.ctx(), id, f.clamp(0.0, 1.0), DRIFT).clamp(0.0, 1.0);
             if f > 0.001 {
                 let fill = Rect::from_min_size(rect.min, Vec2::new((rect.width() * f).max(HEIGHT), HEIGHT));
                 ui.painter().rect_filled(fill, full(fill), color);
@@ -2610,41 +2542,5 @@ mod tests {
         assert_eq!(half.a(), 40);
         // Opaque colors blend as usual
         assert_eq!(lerp_color(Color32::BLACK, Color32::WHITE, 0.5), Color32::from_rgb(128, 128, 128));
-    }
-
-    #[test]
-    fn mid_flight_reversal_is_continuous_without_jumps() {
-        set_animations(true);
-        let ctx = egui::Context::default();
-        let id = egui::Id::unique("test_reversal");
-
-        let step = |time: f64, target: bool| -> f32 {
-            let mut raw = egui::RawInput::default();
-            raw.time = Some(time);
-            raw.predicted_dt = 0.016;
-            let mut val = 0.0;
-            let mut out = ctx.run_ui(raw, |ui| {
-                val = animate(ui.ctx(), id, target);
-            });
-            out.textures_delta.clear();
-            val
-        };
-
-        // Frame 0: initial state false -> 0.0
-        assert_eq!(step(0.0, false), 0.0);
-        // Frame 1..3: animate toward true (0.0 -> ~0.67 at t=50ms)
-        let v1 = step(0.016, true);
-        let v2 = step(0.032, true);
-        let v3 = step(0.050, true);
-        assert!(v1 > 0.0 && v2 > v1 && v3 > v2);
-        assert!(v3 > 0.5, "OutQuint should pass 0.5 early in the transition, got {v3}");
-
-        // Frame 4: reverse back to false mid-flight!
-        // Must descend smoothly from `v3` rather than teleporting down to near 0.0.
-        let v4 = step(0.066, false);
-        assert!(
-            v4 < v3 && v4 > v3 - 0.25,
-            "mid-flight reversal should be continuous from {v3}, got {v4}"
-        );
     }
 }
