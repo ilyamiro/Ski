@@ -5687,6 +5687,9 @@ impl SkiApp {
                                     for (i, (icon, label, action)) in entries.iter().enumerate() {
                                         let resp = material::menu_item(ui, ("submenu", g, idx, i), icon, label, hints[i].as_deref(), &self.theme);
                                         sub_ids.push(resp.id);
+                                        if keys && resp.has_focus() {
+                                            resp.scroll_to_me(None);
+                                        }
                                         if resp.clicked() {
                                             chosen = Some(action.clone());
                                         }
@@ -7910,12 +7913,13 @@ mod tests {
 
         let mut frame = eframe::Frame::_new_kittest();
         let mut time = 0.0;
+        let height = std::cell::Cell::new(900.0);
         // One event, then a few frames for the pointer at rest to interfere
         let mut send = |app: &mut SkiApp, event: egui::Event| {
             for i in 0..4 {
                 time += 0.1;
                 let raw = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 900.0))),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, height.get()))),
                     time: Some(time),
                     events: if i == 0 { vec![event.clone()] } else { Vec::new() },
                     ..Default::default()
@@ -7976,6 +7980,19 @@ mod tests {
         send(&mut app, key(Enter));
         assert!(app.menu.is_none(), "the flyout is dead behind the menu");
         assert_eq!(app.selection.len(), 1);
+
+        // In a window too low for the flyout, the focused entry scrolls into view
+        height.set(110.0);
+        app.open_menu(&egui::Context::default(), pos, MenuTarget::Folder);
+        for _ in 0..=row {
+            send(&mut app, key(ArrowDown));
+        }
+        send(&mut app, key(ArrowRight));
+        // Twice, as scrolling there takes a moment
+        send(&mut app, key(End));
+        send(&mut app, key(End));
+        let last = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
+        assert_eq!(last.interact_rect, last.rect, "the focused entry is cut off");
         std::fs::remove_dir_all(&base).unwrap();
     }
 
