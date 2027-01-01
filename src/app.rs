@@ -102,6 +102,8 @@ struct ContextMenu {
     /// "Open with <default app>" for files that have one; resolved off the UI thread.
     open_label: Option<String>,
     label_rx: Option<mpsc::Receiver<Option<String>>>,
+    /// The keyboard focus is in the flyout of a submenu entry.
+    in_flyout: bool,
 }
 
 #[derive(Clone)]
@@ -1653,7 +1655,7 @@ impl SkiApp {
             rx
         });
         material::reset_anim(ctx, egui::Id::unique("context_menu_anim"), 0.0);
-        self.menu = Some(ContextMenu { pos, target, open_label: None, label_rx });
+        self.menu = Some(ContextMenu { pos, target, open_label: None, label_rx, in_flyout: false });
     }
 
     fn toggle_main_menu(&mut self, ctx: &egui::Context) {
@@ -2169,6 +2171,8 @@ impl SkiApp {
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape))
             && !matches!(self.dialog, Some(Dialog::Conflict { .. }))
+            // Out of a flyout, Escape only goes back to its entry (`render_menu`)
+            && !self.menu.as_ref().is_some_and(|m| m.in_flyout)
             && (self.dialog.is_some() || self.menu.take().is_some()) {
                 if let Some(d) = self.dialog.take() {
                     if let Dialog::Plugin(id) = &d {
@@ -5548,7 +5552,13 @@ impl SkiApp {
             groups.iter().map(|g| g.iter().map(|(_, _, action)| self.menu_hint(action)).collect()).collect();
         let mut chosen = None;
         let mut item_ids = Vec::new();
-        // What the pointer rests on: a submenu entry (with its row), another entry, or nothing yet
+        // While the keyboard is in use, a pointer left lying on the menu opens and closes nothing
+        let keys = material::focus_visible(ctx);
+        let (left, right, escape) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight), i.key_pressed(egui::Key::Escape)));
+        // Whether a key moves the focus into the flyout, and the entry it goes back to
+        let mut enter_flyout = false;
+        let mut sub_row = None;
+        // What the pointer or the focus is on: a submenu entry to open (with its row), another entry, or nothing yet
         let mut sub_hover: Option<Option<(usize, usize, egui::Rect)>> = None;
         let area = egui::Area::new(egui::Id::unique("context_menu"))
             .order(egui::Order::Foreground)
@@ -5577,8 +5587,15 @@ impl SkiApp {
                                         let open = self.menu_sub == Some((g, idx));
                                         let resp = material::menu_submenu_item(ui, ("menu", g, idx), icon, label, open, &self.theme);
                                         item_ids.push(resp.id);
-                                        if interactive && (resp.hovered() || resp.clicked()) {
+                                        let entered = keys && (resp.clicked() || right && resp.has_focus());
+                                        if interactive && (entered || !keys && (resp.hovered() || resp.clicked())) {
                                             sub_hover = Some(Some((g, idx, resp.rect)));
+                                            enter_flyout = entered;
+                                        } else if interactive && keys && resp.has_focus() && !open {
+                                            sub_hover = Some(None);
+                                        }
+                                        if open || entered {
+                                            sub_row = Some(resp.id);
                                         }
                                         continue;
                                     }
@@ -5593,7 +5610,8 @@ impl SkiApp {
                                     }
                                     let resp = menu_item(ui, ("menu", g, idx), icon, shown, hints[g][idx].as_deref(), &self.theme);
                                     item_ids.push(resp.id);
-                                    if resp.hovered() && interactive && sub_hover.is_none() {
+                                    let on = if keys { resp.has_focus() } else { resp.hovered() };
+                                    if on && interactive && sub_hover.is_none() {
                                         sub_hover = Some(None);
                                     }
                                     if resp.clicked() && interactive {
@@ -5612,7 +5630,7 @@ impl SkiApp {
         // The pointer resting on a submenu entry opens its flyout; moving to another entry closes it,
         // unless the pointer is already inside the flyout
         let pointer = ctx.input(|i| i.pointer.hover_pos());
-        let in_flyout = pointer.is_some_and(|p| self.menu_sub_rect.is_some_and(|r| r.expand(2.0).contains(p)));
+        let in_flyout = !keys && pointer.is_some_and(|p| self.menu_sub_rect.is_some_and(|r| r.expand(2.0).contains(p)));
         let mut sub_anchor = None;
         if !interactive {
             self.menu_sub = None;
@@ -5626,7 +5644,15 @@ impl SkiApp {
                 _ => {}
             }
         }
+        // Left and Escape go back from the flyout to its entry
+        if interactive && self.menu_sub.is_some() && (left || escape) {
+            self.menu_sub = None;
+            if let Some(id) = sub_row {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+        }
         let mut flyout_rect = None;
+        let mut sub_ids = Vec::new();
         if let Some((g, idx)) = self.menu_sub
             && let Some((_, _, MenuAction::Submenu(entries))) = groups.get(g).and_then(|grp| grp.get(idx))
         {
@@ -5654,6 +5680,7 @@ impl SkiApp {
                                 egui::ScrollArea::vertical().max_height(screen.height() - 32.0).min_scrolled_height(screen.height() - 32.0).auto_shrink([false, true]).show(ui, |ui| {
                                     for (i, (icon, label, action)) in entries.iter().enumerate() {
                                         let resp = material::menu_item(ui, ("submenu", g, idx, i), icon, label, hints[i].as_deref(), &self.theme);
+                                        sub_ids.push(resp.id);
                                         if resp.clicked() {
                                             chosen = Some(action.clone());
                                         }
@@ -5661,6 +5688,8 @@ impl SkiApp {
                                 });
                             });
                     });
+                // A click on the menu brings it to the front, and the flyout has to stay above it to take any input
+                ctx.set_sublayer(area.response.layer_id, fly.response.layer_id);
                 let side = fly.response.rect;
                 let hinge = egui::pos2(if side.left() >= rect.right() { side.left() } else { side.right() }, row_top);
                 material::popout(ctx, fly.response.layer_id, side.clamp(hinge), 0.88, true);
@@ -5673,7 +5702,27 @@ impl SkiApp {
             // Keyboard: the first arrow press lands on the first (or last) entry, Home and End jump
             ctx.memory_mut(|m| m.set_modal_layer(area.response.layer_id));
             let focused = ctx.memory(|m| m.focused());
-            if !focused.is_some_and(|f| item_ids.contains(&f)) {
+            let sub_at = focused.and_then(|f| sub_ids.iter().position(|id| *id == f));
+            if left || right {
+                // Sideways only goes into and out of a flyout
+                ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            }
+            if let Some(last) = sub_ids.len().checked_sub(1).filter(|_| sub_at.is_some() || enter_flyout || right) {
+                let to = ctx.input(|i| match sub_at {
+                    None => Some(0),
+                    Some(at) if i.key_pressed(egui::Key::ArrowDown) => Some((at + 1).min(last)),
+                    Some(at) if i.key_pressed(egui::Key::ArrowUp) => Some(at.saturating_sub(1)),
+                    Some(_) if i.key_pressed(egui::Key::Home) => Some(0),
+                    Some(_) if i.key_pressed(egui::Key::End) => Some(last),
+                    Some(_) => None,
+                });
+                if let Some(to) = to {
+                    ctx.memory_mut(|m| {
+                        m.request_focus(sub_ids[to]);
+                        m.move_focus(egui::FocusDirection::None);
+                    });
+                }
+            } else if !focused.is_some_and(|f| item_ids.contains(&f)) {
                 let key = ctx.input(|i| {
                     [egui::Key::ArrowDown, egui::Key::Home, egui::Key::ArrowUp, egui::Key::End].into_iter().find(|k| i.key_pressed(*k))
                 });
@@ -5695,6 +5744,10 @@ impl SkiApp {
                     ctx.memory_mut(|m| m.request_focus(*id));
                 }
             }
+        }
+        let in_flyout = ctx.memory(|m| m.focused()).is_some_and(|f| sub_ids.contains(&f));
+        if let Some(menu) = self.menu.as_mut() {
+            menu.in_flyout = in_flyout;
         }
         // The modal layer swallows presses on the header button, so a press there just closes the menu
         let outside_press = interactive
@@ -7826,6 +7879,98 @@ mod tests {
         }
         std::fs::remove_dir_all(&base).unwrap();
     }
+    #[test]
+    fn submenus_open_and_close_from_the_keyboard() {
+        use eframe::App;
+        let base = std::env::temp_dir().join(format!("ski_submenu_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = SkiApp::new(base.clone(), SerpantinumTheme::default(), Settings::default(), &ctx);
+        // Whole frames save the settings and follow the file, which here would be the user's own
+        app.settings_unreadable = true;
+        app.settings_watch = None;
+        app.reload_items();
+        let target = MenuTarget::Folder;
+        let mut entries = app.menu_entries(&target);
+        entries.retain(|g| !g.is_empty());
+        let (g, idx) = entries.iter().enumerate()
+            .find_map(|(g, group)| group.iter().position(|e| matches!(&e.2, MenuAction::Submenu(sub) if matches!(sub[0].2, MenuAction::SelectAll))).map(|i| (g, i)))
+            .unwrap();
+        let row = entries[..g].iter().flatten().chain(&entries[g][..idx]).filter(|e| !matches!(e.2, MenuAction::Unavailable(_))).count();
+        assert!(row > 0, "the pointer rests on the first entry, which must be another one");
+
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut time = 0.0;
+        // One event, then a few frames for the pointer at rest to interfere
+        let mut send = |app: &mut SkiApp, event: egui::Event| {
+            for i in 0..4 {
+                time += 0.1;
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 900.0))),
+                    time: Some(time),
+                    events: if i == 0 { vec![event.clone()] } else { Vec::new() },
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| app.ui(ui, &mut frame));
+                out.textures_delta.clear();
+            }
+        };
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        use egui::Key::*;
+
+        let pos = egui::pos2(300.0, 100.0);
+        send(&mut app, egui::Event::PointerMoved(pos + egui::vec2(40.0, 24.0)));
+        app.open_menu(&egui::Context::default(), pos, target);
+        for _ in 0..=row {
+            send(&mut app, key(ArrowDown));
+        }
+        assert_eq!(app.menu_sub, None);
+        for (open, close) in [(ArrowRight, ArrowLeft), (Enter, Escape)] {
+            send(&mut app, key(open));
+            assert_eq!(app.menu_sub, Some((g, idx)), "{open:?}");
+            for inside in [ArrowDown, ArrowUp, ArrowUp, End, ArrowDown, ArrowRight, Home] {
+                send(&mut app, key(inside));
+                assert_eq!(app.menu_sub, Some((g, idx)), "{inside:?}");
+            }
+            send(&mut app, key(close));
+            assert_eq!(app.menu_sub, None, "{close:?}");
+            assert!(app.menu.is_some(), "{close:?} closed the whole menu");
+        }
+        // The pointer takes over again once it moves
+        send(&mut app, key(ArrowRight));
+        send(&mut app, egui::Event::PointerMoved(pos + egui::vec2(41.0, 24.0)));
+        assert_eq!(app.menu_sub, None);
+        // The focus went with the flyout: back to the entry, in, and run the first one
+        for _ in 0..=row {
+            send(&mut app, key(ArrowDown));
+        }
+        send(&mut app, key(ArrowRight));
+        assert!(app.selection.is_empty());
+        send(&mut app, key(Enter));
+        assert!(app.menu.is_none());
+        assert_eq!(app.selection.len(), 1);
+
+        // Clicking the entry brings the menu in front of its flyout, which must still take the keys
+        app.selection.clear();
+        app.open_menu(&egui::Context::default(), pos, MenuTarget::Folder);
+        for _ in 0..=row {
+            send(&mut app, key(ArrowDown));
+        }
+        send(&mut app, key(ArrowRight));
+        let on_row = egui::pos2(pos.x + 40.0, app.menu_sub_rect.unwrap().top() + 8.0 + material::ENTRY_HEIGHT / 2.0);
+        send(&mut app, egui::Event::PointerMoved(on_row));
+        for pressed in [true, false] {
+            send(&mut app, egui::Event::PointerButton { pos: on_row, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        }
+        assert_eq!(app.menu_sub, Some((g, idx)));
+        send(&mut app, key(ArrowRight));
+        send(&mut app, key(Enter));
+        assert!(app.menu.is_none(), "the flyout is dead behind the menu");
+        assert_eq!(app.selection.len(), 1);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn type_to_filter_takes_the_first_letter_even_when_it_is_a_vim_key() {
         use eframe::App;
