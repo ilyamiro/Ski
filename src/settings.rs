@@ -56,6 +56,8 @@ pub struct Settings {
     pub open_in_new_window: bool,
     /// Stay running after the window closes, so the next one opens at once.
     pub run_in_background: bool,
+    /// Ask GitHub once a day for a new release; only for a Ski installed from a release package.
+    pub check_updates: bool,
     pub confirm_delete: bool,
     /// Copies to the same disk run one after the other.
     pub queue_copies: bool,
@@ -599,6 +601,7 @@ impl Default for Settings {
             vim_keys: false,
             open_in_new_window: false,
             run_in_background: true,
+            check_updates: false,
             confirm_delete: true,
             queue_copies: true,
             type_to_filter: false,

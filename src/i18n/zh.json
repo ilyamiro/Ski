@@ -877,5 +877,8 @@
   "Press Enter to close this window": "按 Enter 键关闭此窗口",
   "Administrator rights are needed to install the update": "安装更新需要管理员权限",
   "{} could not install the package": "{} 无法安装软件包",
-  "Unexpected entry in the package: {}": "软件包中有意外的条目：{}"
+  "Unexpected entry in the package: {}": "软件包中有意外的条目：{}",
+  "Updates": "更新",
+  "Check for updates": "检查更新",
+  "Once a day, if Ski was installed from a .deb, .rpm or .tar.gz of its GitHub releases": "每天一次，仅适用于通过 GitHub 发布的 .deb、.rpm 或 .tar.gz 安装的 Ski"
 }

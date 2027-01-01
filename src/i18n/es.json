@@ -877,5 +877,8 @@
   "Press Enter to close this window": "Pulsa Intro para cerrar esta ventana",
   "Administrator rights are needed to install the update": "Se necesitan permisos de administrador para instalar la actualización",
   "{} could not install the package": "{} no pudo instalar el paquete",
-  "Unexpected entry in the package: {}": "Entrada inesperada en el paquete: {}"
+  "Unexpected entry in the package: {}": "Entrada inesperada en el paquete: {}",
+  "Updates": "Actualizaciones",
+  "Check for updates": "Buscar actualizaciones",
+  "Once a day, if Ski was installed from a .deb, .rpm or .tar.gz of its GitHub releases": "Una vez al día, si Ski se instaló desde un .deb, .rpm o .tar.gz de sus versiones en GitHub"
 }

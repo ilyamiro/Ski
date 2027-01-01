@@ -877,5 +877,8 @@
   "Press Enter to close this window": "Натисніть Enter, щоб закрити це вікно",
   "Administrator rights are needed to install the update": "Для встановлення оновлення потрібні права адміністратора",
   "{} could not install the package": "{}: не вдалося встановити пакет",
-  "Unexpected entry in the package: {}": "Неочікуваний елемент у пакеті: {}"
+  "Unexpected entry in the package: {}": "Неочікуваний елемент у пакеті: {}",
+  "Updates": "Оновлення",
+  "Check for updates": "Перевіряти оновлення",
+  "Once a day, if Ski was installed from a .deb, .rpm or .tar.gz of its GitHub releases": "Раз на день, якщо Ski встановлено з .deb, .rpm або .tar.gz з релізів на GitHub"
 }

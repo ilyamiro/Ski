@@ -1,5 +1,6 @@
-//! Updates for a Ski installed from a package of its GitHub releases: the check every 12 hours, the
-//! download, and the installation as root through polkit, or `sudo` in a terminal without it.
+//! Updates for a Ski installed from a package of its GitHub releases: the daily check (off unless
+//! turned on in Settings), the download, and the installation as root through polkit, or `sudo` in a
+//! terminal without it.
 //! A Ski from anywhere else (Nix, the AUR, Cargo, Docker, a build of one's own) is left to
 //! whatever installed it.
 //!
@@ -27,7 +28,7 @@ use crate::plugins::checksum::Sha256;
 /// The argument that makes Ski install a downloaded package as root and quit.
 pub const APPLY_FLAG: &str = "--apply-update";
 
-const CHECK_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
+const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// How often a window that stays open looks whether a check is due. Shorter than `CHECK_EVERY`
 /// because the wait stands still while the computer sleeps; also how soon a failed check is repeated.
 const LOOK_EVERY: Duration = Duration::from_secs(30 * 60);
@@ -207,7 +208,7 @@ impl State {
         })
     }
 
-    /// Whether 12 hours have passed since the last check. A time in the future means the clock was
+    /// Whether a day has passed since the last check. A time in the future means the clock was
     /// set back, which must not put the check off.
     fn due(&self, now: u64) -> bool {
         now < self.checked || now - self.checked >= CHECK_EVERY.as_secs()
@@ -236,7 +237,7 @@ pub struct Watch {
     _alive: mpsc::Sender<()>,
 }
 
-/// Look for a new version now, unless the last check is recent, and again every 12 hours. `None`
+/// Look for a new version now, unless the last check is recent, and again every 24 hours. `None`
 /// when no package of a release can have installed this Ski.
 pub fn watch(ctx: &egui::Context) -> Option<Watch> {
     let file = state_file().filter(|_| in_place())?;
@@ -755,13 +756,14 @@ mod tests {
     }
 
     #[test]
-    fn checks_are_twelve_hours_apart_and_a_dismissed_offer_waits_for_the_next() {
+    fn checks_are_a_day_apart_and_a_dismissed_offer_waits_for_the_next() {
         let hour = 60 * 60;
         let release = Release { version: version("0.9.0"), size: 1 };
         let mut state = State { checked: 100 * hour, latest: Some(release.clone()), dismissed: false };
+        assert!(!crate::settings::Settings::default().check_updates, "only checks once turned on");
         assert!(State::default().due(100 * hour), "never checked");
-        assert!(!state.due(111 * hour));
-        assert!(state.due(112 * hour));
+        assert!(!state.due(123 * hour));
+        assert!(state.due(124 * hour));
         assert!(state.due(99 * hour), "the clock was set back");
         assert_eq!(state.offer(version("0.8.0")), Some(&release));
         assert_eq!(state.offer(version("0.9.0")), None);

@@ -9,7 +9,8 @@ use crate::update::{self, Download, Offer, Progress, Step, Version, Watch};
 
 #[derive(Default)]
 pub(super) struct Updates {
-    started: bool,
+    /// Whether the setting was on last frame.
+    on: bool,
     watch: Option<Watch>,
     stage: Stage,
     /// The dialog is up, so its absence means that the person closed it.
@@ -48,15 +49,15 @@ enum Click {
 }
 
 impl SkiApp {
-    /// Called once per frame: start watching for a new version, take in what an update reports, and
-    /// open the dialog once nothing else is in the way.
+    /// Called once per frame: watch for a new version while the setting is on, take in what an update
+    /// reports, and open the dialog once nothing else is in the way.
     pub(super) fn poll_updates(&mut self, ctx: &egui::Context) {
-        // Not in `new`, where a file dialog does not know yet that it is one
-        if !std::mem::replace(&mut self.updates.started, true) && self.chooser.is_none() {
-            self.updates.watch = update::watch(ctx);
+        let on = self.settings.check_updates && self.chooser.is_none();
+        if std::mem::replace(&mut self.updates.on, on) != on {
+            self.updates.watch = if on { update::watch(ctx) } else { None };
         }
-        let Some(watch) = &self.updates.watch else { return };
-        for offer in watch.offers.try_iter() {
+        // An update that is already running goes on when the setting is turned off
+        for offer in self.updates.watch.iter().flat_map(|w| w.offers.try_iter()) {
             if matches!(self.updates.stage, Stage::Idle | Stage::Closed(_)) {
                 self.updates.stage = Stage::Offered { offer, ready: None };
             }
@@ -66,7 +67,7 @@ impl SkiApp {
             self.update_dialog_closed();
         }
         self.take_update_steps();
-        let free = self.dialog.is_none() && self.closing_dialog.is_none() && self.menu.is_none() && self.picker.is_none() && !self.is_editing_path;
+        let free = on && self.dialog.is_none() && self.closing_dialog.is_none() && self.menu.is_none() && self.picker.is_none() && !self.is_editing_path;
         if free && matches!(self.updates.stage, Stage::Offered { .. }) {
             self.dialog = Some(Dialog::Update);
             self.updates.shown = true;

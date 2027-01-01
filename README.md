@@ -18,7 +18,7 @@ sudo dnf install ./ski-*.x86_64.rpm        # Fedora, openSUSE
 sudo tar -xzf ski-*-x86_64-linux.tar.gz -C /   # any other distribution
 ```
 
-Installed from one of these, Ski looks for a new release every 12 hours and offers to install it.
+Installed from one of these, Ski can look for a new release once a day and offer to install it: turn on Check for updates in Settings.
 
 Docker, Cargo, Nix, the NixOS module and the home-manager module are covered in [Installation](https://github.com/ilyamiro/Ski/wiki/Installation).
 

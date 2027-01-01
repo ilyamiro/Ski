@@ -574,6 +574,15 @@ impl SkiApp {
             }
         });
 
+        material::section_label(ui, tr("Updates"), &theme);
+        group_card(ui, &theme, |ui| {
+            let desc = Some(tr("Once a day, if Ski was installed from a .deb, .rpm or .tar.gz of its GitHub releases"));
+            if switch_row_with(ui, "check_updates", icons::DOWNLOAD, tr("Check for updates"), desc, &theme, self.settings.check_updates).clicked() {
+                self.settings.check_updates = !self.settings.check_updates;
+                self.persist_settings();
+            }
+        });
+
         material::section_label(ui, tr("File operations"), &theme);
         group_card(ui, &theme, |ui| {
             let desc = Some(tr("Ask before deleting for good or emptying the trash"));

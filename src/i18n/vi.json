@@ -877,5 +877,8 @@
   "Press Enter to close this window": "Nhấn Enter để đóng cửa sổ này",
   "Administrator rights are needed to install the update": "Cần quyền quản trị viên để cài đặt bản cập nhật",
   "{} could not install the package": "{} không thể cài đặt gói",
-  "Unexpected entry in the package: {}": "Mục không mong đợi trong gói: {}"
+  "Unexpected entry in the package: {}": "Mục không mong đợi trong gói: {}",
+  "Updates": "Cập nhật",
+  "Check for updates": "Kiểm tra cập nhật",
+  "Once a day, if Ski was installed from a .deb, .rpm or .tar.gz of its GitHub releases": "Mỗi ngày một lần, nếu Ski được cài từ tệp .deb, .rpm hoặc .tar.gz trong các bản phát hành trên GitHub"
 }
